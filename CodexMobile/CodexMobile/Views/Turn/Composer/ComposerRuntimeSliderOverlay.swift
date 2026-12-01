@@ -1,7 +1,7 @@
 // FILE: ComposerRuntimeSliderOverlay.swift
 // Purpose: Runtime picker popped over the chat from the composer's model pill.
 //          The app blurs behind it (material backdrop) while the keyboard stays
-//          up, and a screen-centered block shows: the fast-mode bolt toggle
+//          up, and a centered block shows the fast-mode bolt toggle
 //          (Central zap outline = off, solid = on), the model + effort label that
 //          opens the model menu, and a fill slider that sweeps the selected
 //          model's reasoning efforts from the first to the last. Tapping the
@@ -37,76 +37,105 @@ struct ComposerRuntimeSliderOverlay: View {
     let selectedModelID: String?
     let isLoadingModels: Bool
     var allowsModelSelection: Bool = true
+    let keyboardOverlap: CGFloat
     let onDismiss: () -> Void
 
     // Drives the whole in/out animation: the backdrop fades while the content
     // pops in place — a centered scale-up, not a slide from anywhere.
     @State private var isVisible = false
     @State private var showsAllModelsSheet = false
+    @State private var pickerHeight: CGFloat = 0
 
     private let appearAnimation = Animation.spring(response: 0.34, dampingFraction: 0.86)
     private let dismissAnimation = Animation.easeIn(duration: 0.18)
+    private let keyboardSpacing: CGFloat = 12
 
     var body: some View {
         ZStack {
-            Rectangle()
-                .fill(.ultraThinMaterial)
-                .ignoresSafeArea()
-                .opacity(isVisible ? 1 : 0)
-                .contentShape(Rectangle())
-                .onTapGesture { dismiss() }
+            Button(action: dismiss) {
+                Rectangle()
+                    .fill(.ultraThinMaterial)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .ignoresSafeArea()
+            .opacity(isVisible ? 1 : 0)
+            .accessibilityLabel("Close")
 
-            // Centered by the ZStack: the picker always lands mid-screen, no
-            // matter where it was opened from or whether the keyboard is up.
-            VStack(spacing: 18) {
-                modelRow
-                if !allowsModelSelection {
-                    Text("This chat's model is fixed. Start a new chat to choose a different model.")
-                        .font(AppFont.caption())
-                        .foregroundStyle(.secondary)
-                        .multilineTextAlignment(.center)
-                }
-                if let status = runtimeState.settingsStatus {
-                    Text(status)
-                        .font(AppFont.caption())
-                        .foregroundStyle(.secondary)
-                }
-
-                if !ascendingEffortOptions.isEmpty {
-                    ComposerEffortSlider(
-                        options: ascendingEffortOptions,
-                        selectedEffort: runtimeState.selectedReasoningEffort
-                            ?? runtimeState.effectiveReasoningEffort,
-                        isDisabled: runtimeState.reasoningMenuDisabled,
-                        onSelect: runtimeActions.selectReasoning
-                    )
-                } else {
-                    // No resolved model yet (bootstrap model/list failed or is
-                    // still in flight): say so instead of showing a bare row.
-                    // Opening the picker retries the fetch, and the slider pops
-                    // in live once options land.
-                    HStack(spacing: 8) {
-                        if isLoadingModels {
-                            ProgressView()
-                                .controlSize(.small)
-                        }
-                        Text(isLoadingModels ? "Loading model options…" : "Model options unavailable. Check the Mac connection.")
-                            .font(AppFont.subheadline())
-                            .foregroundStyle(.secondary)
+            GeometryReader { proxy in
+                let width = max(0, proxy.size.width - 56)
+                let visibleHeight = max(1, proxy.size.height - keyboardOverlap)
+                let availableHeight = max(1, visibleHeight - 2 * keyboardSpacing)
+                // Measure the controls at the actual screen width. The slider's
+                // GeometryReader has a very small ideal width in a sizing probe.
+                let controls = pickerControls
+                    .frame(width: width)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { pickerHeight = $0 }
+                let height = min(pickerHeight, availableHeight)
+                Group {
+                    if pickerHeight > availableHeight {
+                        ScrollView { controls }
+                            .frame(width: width, height: height)
+                    } else {
+                        controls
                     }
                 }
+                .opacity(isVisible ? 1 : 0)
+                .scaleEffect(isVisible ? 1 : 0.85)
+                .position(
+                    x: proxy.size.width / 2,
+                    y: min(proxy.size.height / 2, visibleHeight - keyboardSpacing - height / 2)
+                )
             }
-            .padding(.horizontal, 28)
-            .opacity(isVisible ? 1 : 0)
-            // Scaled on the controls block alone so the picker expands from
-            // its own center and reads as popping into place.
-            .scaleEffect(isVisible ? 1 : 0.85)
         }
+        .accessibilityAction(.escape, dismiss)
         .onAppear {
             withAnimation(appearAnimation) { isVisible = true }
         }
         .sheet(isPresented: $showsAllModelsSheet) {
             allModelsSheet
+        }
+    }
+
+    private var pickerControls: some View {
+        VStack(spacing: 18) {
+            modelRow
+            if !allowsModelSelection {
+                Text("This chat's model is fixed. Start a new chat to choose a different model.")
+                    .font(AppFont.caption())
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+            }
+            if let status = runtimeState.settingsStatus {
+                Text(status)
+                    .font(AppFont.caption())
+                    .foregroundStyle(.secondary)
+            }
+
+            if !ascendingEffortOptions.isEmpty {
+                ComposerEffortSlider(
+                    options: ascendingEffortOptions,
+                    selectedEffort: runtimeState.selectedReasoningEffort
+                        ?? runtimeState.effectiveReasoningEffort,
+                    isDisabled: runtimeState.reasoningMenuDisabled,
+                    onSelect: runtimeActions.selectReasoning
+                )
+            } else {
+                // No resolved model yet (bootstrap model/list failed or is
+                // still in flight): say so instead of showing a bare row.
+                // Opening the picker retries the fetch, and the slider pops
+                // in live once options land.
+                HStack(spacing: 8) {
+                    if isLoadingModels {
+                        ProgressView()
+                            .controlSize(.small)
+                    }
+                    Text(isLoadingModels ? "Loading model options…" : "Model options unavailable. Check the Mac connection.")
+                        .font(AppFont.subheadline())
+                        .foregroundStyle(.secondary)
+                }
+            }
         }
     }
 

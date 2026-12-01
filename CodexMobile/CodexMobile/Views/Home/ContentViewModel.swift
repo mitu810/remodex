@@ -14,16 +14,19 @@ final class ContentViewModel {
     private var hasAttemptedInitialAutoConnect = false
     private var lastSidebarOpenSyncAt: Date = .distantPast
     private let autoReconnectBackoffNanoseconds: [UInt64] = [1_000_000_000, 3_000_000_000]
+    private let slowReconnectBackoffNanoseconds: UInt64 = 30_000_000_000
     private let launchReconnectAttemptLimit = 10
     private let reconnectSleepChunkNanoseconds: UInt64 = 100_000_000
     private(set) var isRunningAutoReconnect = false
     private(set) var isRunningManualReconnect = false
-    private(set) var isSwitchingMac = false
-    private(set) var isCancellingMacSwitch = false
+    private var autoReconnectGeneration = 0
+    private var manualReconnectGeneration = 0
+    private var deviceSwitchID: UUID?
+    @ObservationIgnored private var restoreInterruptedQRPairing: (() -> Void)?
+    var isSwitchingMac: Bool { switchingMacDeviceId != nil }
     private(set) var switchingMacDeviceId: String?
     private(set) var macSwitchNotice: String?
     private var shouldCancelManualReconnect = false
-    private let macSwitchInterruptTimeoutNanoseconds: UInt64 = 1_500_000_000
     // Test hooks keep reconnect verification fast without changing production retry behavior.
     @ObservationIgnored var reconnectAttemptLimitOverride: Int?
     @ObservationIgnored var launchReconnectAttemptLimitOverride: Int?
@@ -68,29 +71,9 @@ final class ContentViewModel {
         return true
     }
 
-    // Connects to the relay WebSocket using a scanned QR code payload.
-    func connectToRelay(pairingPayload: CodexPairingQRPayload, codex: CodexService) async {
-        await stopAutoReconnectForManualScan(codex: codex)
-        // Avoid logging live pairing metadata; the relay URL path includes a bearer-like session id.
-        let fullURL = "\(pairingPayload.relay)/\(pairingPayload.sessionId)"
-        codex.rememberRelayPairing(pairingPayload)
-
-        do {
-            try await connectWithAutoRecovery(
-                codex: codex,
-                performAutoRetry: true,
-                serverURLProvider: { fullURL }
-            )
-        } catch {
-            if codex.lastErrorMessage?.isEmpty ?? true {
-                codex.lastErrorMessage = codex.userFacingConnectFailureMessage(error)
-            }
-        }
-    }
-
     // Connects or disconnects the relay.
     func toggleConnection(codex: CodexService) async {
-        if codex.isConnected {
+        if codex.isSessionReady {
             await codex.disconnect()
             codex.clearSavedRelaySession()
             return
@@ -103,23 +86,31 @@ final class ContentViewModel {
         // Flips the UI into an immediate busy state before the reconnect handoff reaches the socket layer.
         shouldCancelManualReconnect = false
         isRunningManualReconnect = true
-        defer { isRunningManualReconnect = false }
+        manualReconnectGeneration &+= 1
+        let generation = manualReconnectGeneration
+        let shouldContinue = { self.manualReconnectGeneration == generation && self.shouldContinueManualReconnect }
+        defer {
+            if manualReconnectGeneration == generation { isRunningManualReconnect = false }
+        }
 
         await stopAutoReconnectForManualRetry(codex: codex)
 
-        guard shouldContinueManualReconnect else {
-            codex.connectionRecoveryState = .idle
-            return
-        }
+        guard shouldContinue() else { return }
         do {
             try await connectWithAutoRecovery(
                 codex: codex,
                 performAutoRetry: true,
-                continueWhile: { self.shouldContinueManualReconnect },
-                serverURLProvider: { await self.preferredReconnectURL(codex: codex) }
+                continueWhile: shouldContinue,
+                serverURLProvider: {
+                    try await self.resolveReconnectURLRetryingNetworkFailure(
+                        codex: codex,
+                        deviceID: codex.normalizedCurrentTrustedMacDeviceId,
+                        continueWhile: shouldContinue
+                    )
+                }
             )
         } catch {
-            if isCancellationLikeError(error) {
+            if !shouldContinue() || isCancellationLikeError(error) {
                 return
             }
             if codex.lastErrorMessage?.isEmpty ?? true {
@@ -137,34 +128,43 @@ final class ContentViewModel {
         codex.shouldAutoReconnectOnForeground = false
         codex.connectionRecoveryState = .retrying(attempt: 0, message: "Preparing reconnect...")
         codex.lastErrorMessage = nil
+        invalidateAutoReconnect()
         codex.cancelTrustedSessionResolve()
 
         if codex.isConnecting || codex.isConnected {
             await codex.disconnect()
         }
 
-        while isRunningAutoReconnect || codex.isConnecting {
-            await sleepForReconnectBackoff(100_000_000)
-        }
     }
 
     // Lets the manual QR flow take over instead of competing with the foreground reconnect loop.
-    func stopAutoReconnectForManualScan(codex: CodexService) async {
+    func stopAutoReconnectForManualScan(codex: CodexService) {
+        if deviceSwitchID != nil {
+            requestMacSwitchCancellation(codex: codex)
+            codex.shouldAutoReconnectOnForeground = false
+        } else {
+            cancelReconnectWork(codex: codex)
+        }
+    }
+
+    private func cancelReconnectWork(codex: CodexService) {
         shouldCancelManualReconnect = true
+        manualReconnectGeneration &+= 1
+        isRunningManualReconnect = false
+        invalidateAutoReconnect()
         codex.shouldAutoReconnectOnForeground = false
         codex.connectionRecoveryState = .idle
         codex.lastErrorMessage = nil
         codex.cancelTrustedSessionResolve()
 
-        // Cancel any in-flight reconnect so the scanner can appear immediately instead of waiting
-        // for a stalled handshake to time out on its own.
-        if codex.isConnecting || codex.isConnected {
-            await codex.disconnect()
+        if codex.isConnecting || codex.isConnected || codex.connectionAttempt != nil {
+            codex.disconnectImmediately()
         }
+    }
 
-        while isRunningManualReconnect || isRunningAutoReconnect || codex.isConnecting {
-            await sleepForReconnectBackoff(100_000_000)
-        }
+    private func invalidateAutoReconnect() {
+        autoReconnectGeneration &+= 1
+        isRunningAutoReconnect = false
     }
 
     // Attempts one automatic connection on app launch using saved relay session.
@@ -184,10 +184,15 @@ final class ContentViewModel {
 
         // Cold launches after device sleep often start before the bridge has re-registered
         // its fresh relay session, so use the foreground recovery loop instead of one short attempt.
+        await reconnectAsOnLaunch(codex: codex)
+    }
+
+    private func reconnectAsOnLaunch(codex: CodexService, selectedDevice: String? = nil) async {
         codex.shouldAutoReconnectOnForeground = true
         await attemptAutoReconnectOnForegroundIfNeeded(
             codex: codex,
-            maxAttempts: launchReconnectAttemptLimitOverride ?? launchReconnectAttemptLimit
+            maxAttempts: launchReconnectAttemptLimitOverride ?? launchReconnectAttemptLimit,
+            selectedDevice: selectedDevice
         )
     }
 
@@ -202,45 +207,55 @@ final class ContentViewModel {
     // Reconnects after wake/cold-launch while allowing trusted session resolve to become live.
     private func attemptAutoReconnectOnForegroundIfNeeded(
         codex: CodexService,
-        maxAttempts: Int
+        maxAttempts: Int,
+        selectedDevice: String? = nil
     ) async {
-        guard codex.shouldAutoReconnectOnForeground, !isRunningAutoReconnect else {
+        guard canContinueForegroundReconnect(codex, selectedDevice: selectedDevice),
+              !isRunningAutoReconnect, !isRunningManualReconnect else {
             return
         }
 
         isRunningAutoReconnect = true
-        defer { isRunningAutoReconnect = false }
+        autoReconnectGeneration &+= 1
+        let generation = autoReconnectGeneration
+        defer {
+            if autoReconnectGeneration == generation { isRunningAutoReconnect = false }
+        }
 
         var attempt = 0
 
-        // Keep retryable reconnects alive until the socket recovers or the pairing becomes invalid.
-        while codex.shouldAutoReconnectOnForeground, attempt < maxAttempts {
+        while autoReconnectGeneration == generation && canContinueForegroundReconnect(codex, selectedDevice: selectedDevice) {
+            if let selectedDevice, codex.normalizedCurrentTrustedMacDeviceId != selectedDevice { return }
+            if codex.isSessionReady {
+                finishSuccessfulReconnect(codex)
+                return
+            }
 
-            let reconnectResolution = await autoRecoveryReconnectURLResolution(codex: codex)
+            if codex.isConnecting {
+                await sleepForReconnectBackoff(
+                    300_000_000,
+                    continueWhile: {
+                        self.autoReconnectGeneration == generation
+                            && self.canContinueForegroundReconnect(codex, selectedDevice: selectedDevice)
+                    }
+                )
+                continue
+            }
+
+            let resolvingDeviceId = codex.normalizedCurrentTrustedMacDeviceId
+            let reconnectResolution = await autoRecoveryReconnectURLResolution(codex: codex, selectedDevice: selectedDevice)
+            guard autoReconnectGeneration == generation else { return }
+            if let selectedDevice, codex.normalizedCurrentTrustedMacDeviceId != selectedDevice { return }
+            if reconnectResolution.url == nil, resolvingDeviceId != codex.normalizedCurrentTrustedMacDeviceId {
+                attempt = 0
+                continue
+            }
             guard reconnectResolution.shouldKeepRetrying else {
                 codex.shouldAutoReconnectOnForeground = false
                 codex.connectionRecoveryState = .idle
                 return
             }
-
-            if codex.isConnected {
-                codex.shouldAutoReconnectOnForeground = false
-                codex.connectionRecoveryState = .idle
-                codex.lastErrorMessage = nil
-                return
-            }
-
-            if codex.isConnecting {
-                if !codex.shouldAutoReconnectOnForeground {
-                    codex.connectionRecoveryState = .idle
-                    return
-                }
-                await sleepForReconnectBackoff(
-                    300_000_000,
-                    continueWhile: { codex.shouldAutoReconnectOnForeground }
-                )
-                continue
-            }
+            guard canContinueForegroundReconnect(codex, selectedDevice: selectedDevice) else { return }
 
             guard let fullURL = reconnectResolution.url else {
                 codex.lastErrorMessage = nil
@@ -248,13 +263,9 @@ final class ContentViewModel {
                     attempt: max(1, attempt + 1),
                     message: "Reconnecting..."
                 )
-                let backoffIndex = min(attempt, autoReconnectBackoffNanoseconds.count - 1)
-                let backoff = autoReconnectBackoffNanoseconds[backoffIndex]
-                attempt += 1
-                await sleepForReconnectBackoff(
-                    backoff,
-                    continueWhile: { codex.shouldAutoReconnectOnForeground }
-                )
+                let backoff = foregroundReconnectBackoff(attemptIndex: attempt, fastAttemptLimit: maxAttempts)
+                attempt = min(attempt + 1, maxAttempts)
+                await waitForForegroundReconnect(backoff, codex: codex, generation: generation, selectedDevice: selectedDevice)
                 continue
             }
             do {
@@ -263,11 +274,15 @@ final class ContentViewModel {
                     message: "Reconnecting..."
                 )
                 try await connect(codex: codex, serverURL: fullURL)
-                codex.connectionRecoveryState = .idle
-                codex.lastErrorMessage = nil
-                codex.shouldAutoReconnectOnForeground = false
+                guard autoReconnectGeneration == generation else { return }
+                finishSuccessfulReconnect(codex)
                 return
             } catch {
+                guard autoReconnectGeneration == generation else { return }
+                if let resolvingDeviceId, codex.trustedMacRecord(for: resolvingDeviceId) == nil {
+                    attempt = 0
+                    continue
+                }
                 if codex.secureConnectionState == .rePairRequired {
                     codex.connectionRecoveryState = .idle
                     codex.shouldAutoReconnectOnForeground = false
@@ -304,31 +319,54 @@ final class ContentViewModel {
                     message: codex.recoveryStatusMessage(for: error)
                 )
 
-                let backoffIndex = min(attempt, autoReconnectBackoffNanoseconds.count - 1)
-                let backoff = autoReconnectBackoffNanoseconds[backoffIndex]
-                attempt += 1
-                await sleepForReconnectBackoff(
-                    backoff,
-                    continueWhile: { codex.shouldAutoReconnectOnForeground }
-                )
+                let backoff = foregroundReconnectBackoff(attemptIndex: attempt, fastAttemptLimit: maxAttempts)
+                attempt = min(attempt + 1, maxAttempts)
+                await waitForForegroundReconnect(backoff, codex: codex, generation: generation, selectedDevice: selectedDevice)
             }
         }
+    }
 
-        // Exhausted all attempts — stop retrying but keep the saved pairing for next foreground cycle.
-        if attempt >= maxAttempts {
-            codex.shouldAutoReconnectOnForeground = false
-            codex.connectionRecoveryState = .idle
-            codex.lastErrorMessage = String(localized: "Could not reconnect. Tap Reconnect to try again.")
+    private func canContinueForegroundReconnect(_ codex: CodexService, selectedDevice: String?) -> Bool {
+        let ownsSelection = selectedDevice != nil && switchingMacDeviceId == selectedDevice
+        return codex.shouldAutoReconnectOnForeground && codex.isAppInForeground && !Task.isCancelled
+            && (!isSwitchingMac || ownsSelection)
+    }
+
+    private func foregroundReconnectBackoff(attemptIndex: Int, fastAttemptLimit: Int) -> UInt64 {
+        if attemptIndex >= fastAttemptLimit - 1 {
+            return slowReconnectBackoffNanoseconds
         }
+        return autoReconnectBackoffNanoseconds[min(attemptIndex, autoReconnectBackoffNanoseconds.count - 1)]
+    }
+
+    private func waitForForegroundReconnect(_ backoff: UInt64, codex: CodexService, generation: Int, selectedDevice: String?) async {
+        guard generation == autoReconnectGeneration else { return }
+        // The selection is committed. Keep retrying that device, but release the
+        // switch UI so the user can retry immediately or open the pairing scanner.
+        if let selectedDevice, switchingMacDeviceId == selectedDevice {
+            switchingMacDeviceId = nil
+        }
+        let routeRevision = codex.networkRouteRevision
+        await sleepForReconnectBackoff(backoff, continueWhile: {
+            self.autoReconnectGeneration == generation && self.canContinueForegroundReconnect(codex, selectedDevice: selectedDevice)
+                && codex.networkRouteRevision == routeRevision
+        })
+    }
+
+    private func finishSuccessfulReconnect(_ codex: CodexService) {
+        codex.connectionRecoveryState = .idle
+        codex.lastErrorMessage = nil
+        codex.shouldAutoReconnectOnForeground = false
+        codex.clearPreviousTrustedMacDeviceId()
+        macSwitchNotice = nil
     }
 }
-
-private struct MacSwitchInterruptTimeout: Error {}
 
 extension ContentViewModel {
     private enum ReconnectURLResolution {
         case use(String)
         case fallbackToSaved
+        case networkUnavailable
         case retryLater
         case stop
     }
@@ -357,19 +395,24 @@ extension ContentViewModel {
         codex: CodexService,
         performAutoRetry: Bool,
         continueWhile shouldContinue: (() -> Bool)? = nil,
-        serverURLProvider: () async -> String?
+        serverURLProvider: () async throws -> String?
     ) async throws {
         guard !isRunningAutoReconnect else {
             return
         }
 
         isRunningAutoReconnect = true
-        defer { isRunningAutoReconnect = false }
+        autoReconnectGeneration &+= 1
+        let generation = autoReconnectGeneration
+        defer {
+            if autoReconnectGeneration == generation { isRunningAutoReconnect = false }
+        }
 
         let maxAttemptIndex = performAutoRetry ? autoReconnectBackoffNanoseconds.count : 0
         var lastError: Error?
 
         for attemptIndex in 0...maxAttemptIndex {
+            guard autoReconnectGeneration == generation else { throw CancellationError() }
             if Task.isCancelled {
                 codex.connectionRecoveryState = .idle
                 throw CancellationError()
@@ -380,7 +423,9 @@ extension ContentViewModel {
                 throw CancellationError()
             }
 
-            guard let serverURL = await serverURLProvider() else {
+            let providedURL = try await serverURLProvider()
+            guard autoReconnectGeneration == generation else { throw CancellationError() }
+            guard let serverURL = providedURL else {
                 codex.connectionRecoveryState = .idle
                 return
             }
@@ -390,22 +435,13 @@ extension ContentViewModel {
                 throw CancellationError()
             }
 
-            if attemptIndex > 0 {
-                codex.connectionRecoveryState = .retrying(
-                    attempt: attemptIndex,
-                    message: "Connection timed out. Retrying..."
-                )
-            }
-
             do {
                 try await connect(codex: codex, serverURL: serverURL)
-                codex.connectionRecoveryState = .idle
-                codex.lastErrorMessage = nil
-                codex.shouldAutoReconnectOnForeground = false
-                codex.clearPreviousTrustedMacDeviceId()
-                macSwitchNotice = nil
+                guard autoReconnectGeneration == generation else { throw CancellationError() }
+                finishSuccessfulReconnect(codex)
                 return
             } catch {
+                guard autoReconnectGeneration == generation else { throw CancellationError() }
                 if isCancellationLikeError(error) {
                     codex.connectionRecoveryState = .idle
                     throw error
@@ -443,6 +479,7 @@ extension ContentViewModel {
                     autoReconnectBackoffNanoseconds[attemptIndex],
                     continueWhile: shouldContinue
                 )
+                guard autoReconnectGeneration == generation else { throw CancellationError() }
                 if Task.isCancelled {
                     codex.connectionRecoveryState = .idle
                     throw CancellationError()
@@ -479,7 +516,7 @@ extension ContentViewModel {
             return resolvedURL
         case .fallbackToSaved:
             return savedReconnectURL(codex: codex, targetMacDeviceId: targetMacDeviceId)
-        case .retryLater:
+        case .retryLater, .networkUnavailable:
             return nil
         case .stop:
             return nil
@@ -487,11 +524,12 @@ extension ContentViewModel {
     }
 
     // Keeps launch/foreground recovery alive while the bridge is still re-registering after sleep.
-    private func autoRecoveryReconnectURLResolution(codex: CodexService) async -> AutoRecoveryReconnectURLResolution {
+    private func autoRecoveryReconnectURLResolution(codex: CodexService, selectedDevice: String? = nil) async -> AutoRecoveryReconnectURLResolution {
         let targetMacDeviceId = codex.normalizedCurrentTrustedMacDeviceId
         switch await trustedReconnectResolution(
             codex: codex,
-            targetMacDeviceId: targetMacDeviceId
+            targetMacDeviceId: targetMacDeviceId,
+            allowsDeviceFallback: selectedDevice == nil
         ) {
         case .use(let resolvedURL):
             return AutoRecoveryReconnectURLResolution(url: resolvedURL, shouldKeepRetrying: true)
@@ -503,7 +541,7 @@ extension ContentViewModel {
                 url: nil,
                 shouldKeepRetrying: codex.hasTrustedMacReconnectCandidate
             )
-        case .retryLater:
+        case .retryLater, .networkUnavailable:
             return AutoRecoveryReconnectURLResolution(url: nil, shouldKeepRetrying: true)
         case .stop:
             return AutoRecoveryReconnectURLResolution(url: nil, shouldKeepRetrying: false)
@@ -520,8 +558,10 @@ extension ContentViewModel {
 
     private func trustedReconnectResolution(
         codex: CodexService,
-        targetMacDeviceId: String?
+        targetMacDeviceId: String?,
+        allowsDeviceFallback: Bool = true
     ) async -> ReconnectURLResolution {
+        let generation = autoReconnectGeneration
         let normalizedTargetMacDeviceId = normalizedMacDeviceId(targetMacDeviceId)
         guard let targetMacDeviceId = normalizedTargetMacDeviceId,
               let trustedMac = codex.trustedMacRecord(for: targetMacDeviceId),
@@ -542,12 +582,13 @@ extension ContentViewModel {
             logMacSwitchState("resolve-use-live-session", targetMacDeviceId: targetMacDeviceId, codex: codex)
             return .use(trustedReconnectURL)
         } catch let error as CodexTrustedSessionResolveError {
+            guard generation == autoReconnectGeneration, !Task.isCancelled else { return .stop }
             logMacSwitchState(
                 "resolve-error \(String(describing: error))",
                 targetMacDeviceId: targetMacDeviceId,
                 codex: codex
             )
-            if case .macOffline = error,
+            if allowsDeviceFallback, case .macOffline = error,
                let alternate = await resolvedAlternateTrustedReconnectURL(
                     codex: codex,
                     offlineTrustedMac: trustedMac
@@ -559,7 +600,8 @@ extension ContentViewModel {
                 )
                 return .use(alternate.url)
             }
-            if case .macOffline = error {
+            guard generation == autoReconnectGeneration, !Task.isCancelled else { return .stop }
+            if allowsDeviceFallback, case .macOffline = error {
                 let prunedCount = codex.pruneOfflineTrustedMacRecords(matching: trustedMac)
                 logMacSwitchState(
                     "pruned-offline-selection count=\(prunedCount)",
@@ -579,6 +621,7 @@ extension ContentViewModel {
             logMacSwitchState("resolve-cancelled", targetMacDeviceId: targetMacDeviceId, codex: codex)
             return .stop
         } catch {
+            guard generation == autoReconnectGeneration, !Task.isCancelled else { return .stop }
             if savedReconnectURL(codex: codex, targetMacDeviceId: targetMacDeviceId) == nil {
                 codex.lastErrorMessage = codex.userFacingTurnErrorMessageForFooter(from: error)
             }
@@ -597,13 +640,17 @@ extension ContentViewModel {
         codex: CodexService,
         targetMacDeviceId: String
     ) async throws -> String? {
-        let resolved = try await codex.resolveTrustedMacSession(deviceId: targetMacDeviceId)
+        let generation = autoReconnectGeneration
+        let resolved = try await codex.resolveTrustedMacSession(deviceId: targetMacDeviceId, updateConnection: false)
+        try Task.checkCancellation()
+        guard generation == autoReconnectGeneration else { throw CancellationError() }
         guard let trustedMac = codex.trustedMacRecord(for: targetMacDeviceId),
               let relayURL = trustedMac.relayURL?.trimmingCharacters(in: .whitespacesAndNewlines),
               !relayURL.isEmpty else {
             return nil
         }
         try validateResolvedTrustedReconnectTarget(resolved, trustedMac: trustedMac)
+        codex.applyResolvedTrustedSession(resolved, relayURL: relayURL)
         return "\(relayURL)/\(resolved.sessionId)"
     }
 
@@ -616,7 +663,9 @@ extension ContentViewModel {
             for: offlineTrustedMac,
             codex: codex
         )
+        let generation = autoReconnectGeneration
         for candidate in candidates {
+            guard generation == autoReconnectGeneration, !Task.isCancelled else { return nil }
             do {
                 guard let url = try await resolvedTrustedReconnectURL(
                     codex: codex,
@@ -624,6 +673,7 @@ extension ContentViewModel {
                 ) else {
                     continue
                 }
+                guard generation == autoReconnectGeneration, !Task.isCancelled else { return nil }
                 codex.setCurrentTrustedMacDeviceId(candidate.macDeviceId)
                 return (url, candidate.macDeviceId)
             } catch {
@@ -718,6 +768,7 @@ extension ContentViewModel {
                 codex.lastErrorMessage = nil
                 return .fallbackToSaved
             }
+            codex.secureConnectionState = .rePairRequired
             codex.connectionRecoveryState = .idle
             codex.shouldAutoReconnectOnForeground = false
             codex.lastErrorMessage = message
@@ -728,9 +779,34 @@ extension ContentViewModel {
             if !hasSavedReconnectURL {
                 codex.secureConnectionState = .liveSessionUnresolved
                 codex.lastErrorMessage = message
+                if case .network = error { return .networkUnavailable }
             }
             return .fallbackToSaved
         }
+    }
+
+    // A short-lived relay lookup failure should not end a manual reconnect.
+    private func resolveReconnectURLRetryingNetworkFailure(
+        codex: CodexService,
+        deviceID: String?,
+        continueWhile: @escaping () -> Bool
+    ) async throws -> String? {
+        for attempt in 0...autoReconnectBackoffNanoseconds.count {
+            try Task.checkCancellation()
+            guard continueWhile() else { throw CancellationError() }
+            let resolution = await trustedReconnectResolution(codex: codex, targetMacDeviceId: deviceID)
+            try Task.checkCancellation()
+            guard continueWhile() else { throw CancellationError() }
+            switch resolution {
+            case .use(let url): return url
+            case .fallbackToSaved: return savedReconnectURL(codex: codex, targetMacDeviceId: deviceID)
+            case .retryLater, .stop: return nil
+            case .networkUnavailable:
+                guard attempt < autoReconnectBackoffNanoseconds.count else { return nil }
+                await sleepForReconnectBackoff(autoReconnectBackoffNanoseconds[attempt], continueWhile: continueWhile)
+            }
+        }
+        return nil
     }
 
     // Reuses the last QR-resolved session when trusted lookup is unavailable or not yet supported end-to-end.
@@ -756,215 +832,156 @@ extension ContentViewModel {
         return currentDeviceId != targetDeviceId
     }
 
-    func switchToTrustedMac(deviceId: String, codex: CodexService, interruptActiveTurns: Bool = true) async throws {
-        let normalizedTargetMacDeviceId = try normalizedRequiredMacDeviceId(deviceId)
-        logMacSwitchState("start", targetMacDeviceId: normalizedTargetMacDeviceId, codex: codex)
-        guard normalizedTargetMacDeviceId != codex.normalizedCurrentTrustedMacDeviceId
-            || (!interruptActiveTurns && !codex.isConnected) else {
-            logMacSwitchState("ignored-already-current", targetMacDeviceId: normalizedTargetMacDeviceId, codex: codex)
-            return
+    func switchToTrustedMac(deviceId: String, codex: CodexService) async throws {
+        try Task.checkCancellation()
+        let target = try normalizedRequiredMacDeviceId(deviceId)
+        guard let device = codex.trustedMacRecord(for: target) else { throw CodexTrustedSessionResolveError.noTrustedMac }
+        requestMacSwitchCancellation(codex: codex)
+        guard !codex.hasReadySession(for: target) else { return }
+
+        let previousDevice = codex.normalizedCurrentTrustedMacDeviceId
+        if previousDevice != target, !codex.isConnected, !codex.isConnecting {
+            codex.saveLocalState(for: previousDevice)
         }
-        guard !isSwitchingMac else {
-            logMacSwitchState("ignored-switch-in-flight", targetMacDeviceId: normalizedTargetMacDeviceId, codex: codex)
-            return
+        cancelReconnectWork(codex: codex)
+        codex.selectSavedRelayPairing(for: device)
+        if previousDevice != target {
+            prepareMacSwitchState(for: target, codex: codex, loadCachedMessages: true)
         }
+        try await reconnectSelectedDevice(target, codex: codex)
+    }
 
-        isSwitchingMac = true
-        isCancellingMacSwitch = false
-        switchingMacDeviceId = normalizedTargetMacDeviceId
-        macSwitchNotice = nil
-        defer {
-            isCancellingMacSwitch = false
-            switchingMacDeviceId = nil
-            isSwitchingMac = false
-        }
-
-        var effectiveTargetMacDeviceId = normalizedTargetMacDeviceId
-        let previousCurrentTrustedMacDeviceId = codex.normalizedCurrentTrustedMacDeviceId
-        let previousErrorMessage = codex.lastErrorMessage
-        codex.lastErrorMessage = nil
-
-        do {
-            // Resolve the selected Mac before touching the live socket so an offline/stale record cannot drop the current connection.
-            guard let fullURL = await preferredReconnectURL(
-                codex: codex,
-                targetMacDeviceId: normalizedTargetMacDeviceId
-            ) else {
-                let switchFailureMessage = macSwitchNotice
-                    ?? codex.lastErrorMessage
-                    ?? "Could not reconnect to the selected device."
-                macSwitchNotice = switchFailureMessage
-                codex.lastErrorMessage = isConnectedToDifferentCurrentDevice(
-                    codex: codex,
-                    targetMacDeviceId: normalizedTargetMacDeviceId
-                ) ? previousErrorMessage : switchFailureMessage
-                logMacSwitchState("missing-reconnect-url-keeping-current", targetMacDeviceId: normalizedTargetMacDeviceId, codex: codex)
-                throw CodexServiceError.invalidInput("Could not reconnect to the selected device.")
-            }
-            if let resolvedMacDeviceId = codex.normalizedRelayMacDeviceId,
-               resolvedMacDeviceId != effectiveTargetMacDeviceId {
-                effectiveTargetMacDeviceId = resolvedMacDeviceId
-                switchingMacDeviceId = resolvedMacDeviceId
-                logMacSwitchState("retargeted-live-record", targetMacDeviceId: resolvedMacDeviceId, codex: codex)
-            }
-
-            if interruptActiveTurns {
-                try await interruptRunningTurnsBeforeMacSwitchIfNeeded(codex: codex)
-            }
-            await stopAutoReconnectForManualRetry(codex: codex)
-
-            codex.saveLocalState(for: previousCurrentTrustedMacDeviceId)
-            beginMacSwitchContext(effectiveTargetMacDeviceId, codex: codex)
-            if let previousCurrentTrustedMacDeviceId {
-                codex.setPreviousTrustedMacDeviceId(previousCurrentTrustedMacDeviceId)
-            } else {
-                codex.clearPreviousTrustedMacDeviceId()
-            }
-            codex.setCurrentTrustedMacDeviceId(effectiveTargetMacDeviceId)
-            await codex.disconnect(preserveReconnectIntent: false)
-            prepareMacSwitchState(for: effectiveTargetMacDeviceId, codex: codex, loadCachedMessages: false)
-            logMacSwitchState("prepared-target-state", targetMacDeviceId: effectiveTargetMacDeviceId, codex: codex)
-
-            if let resolvedMacDeviceId = codex.normalizedRelayMacDeviceId,
-               resolvedMacDeviceId != effectiveTargetMacDeviceId {
-                effectiveTargetMacDeviceId = resolvedMacDeviceId
-                switchingMacDeviceId = resolvedMacDeviceId
-                codex.setCurrentTrustedMacDeviceId(resolvedMacDeviceId)
-                codex.macScopedContextOverrideDeviceId = resolvedMacDeviceId
-                prepareMacSwitchState(for: resolvedMacDeviceId, codex: codex, loadCachedMessages: false)
-                logMacSwitchState("retargeted-live-record", targetMacDeviceId: resolvedMacDeviceId, codex: codex)
-            }
-
-            logMacSwitchState("connect-start", targetMacDeviceId: effectiveTargetMacDeviceId, codex: codex)
-            try await connectWithAutoRecovery(
-                codex: codex,
-                performAutoRetry: true,
-                continueWhile: { !self.isCancellingMacSwitch },
-                serverURLProvider: { fullURL }
-            )
-            codex.setCurrentTrustedMacDeviceId(effectiveTargetMacDeviceId)
-            macSwitchNotice = nil
-            endMacSwitchContext(codex: codex, persistThreadSnapshot: true)
-            logMacSwitchState("success", targetMacDeviceId: effectiveTargetMacDeviceId, codex: codex)
-        } catch is CancellationError {
-            logMacSwitchState("cancelled", targetMacDeviceId: effectiveTargetMacDeviceId, codex: codex)
-            await finalizeCancelledMacSwitch(
-                previousCurrentTrustedMacDeviceId: previousCurrentTrustedMacDeviceId,
-                codex: codex
-            )
-            throw CancellationError()
-        } catch {
-            if isCancellingMacSwitch {
-                logMacSwitchState("cancel-requested", targetMacDeviceId: effectiveTargetMacDeviceId, codex: codex)
-                await finalizeCancelledMacSwitch(
-                    previousCurrentTrustedMacDeviceId: previousCurrentTrustedMacDeviceId,
-                    codex: codex
-                )
-                throw CancellationError()
-            }
-            if codex.isConnected || codex.isInitialized {
-                codex.setCurrentTrustedMacDeviceId(previousCurrentTrustedMacDeviceId)
-                codex.clearPreviousTrustedMacDeviceId()
-                endMacSwitchContext(codex: codex)
-                macSwitchNotice = macSwitchNotice
-                    ?? codex.lastErrorMessage
-                    ?? previousErrorMessage
-                    ?? codex.userFacingConnectFailureMessage(error)
-                codex.lastErrorMessage = previousErrorMessage
-                logMacSwitchState("failed-before-disconnect-kept-current \(macSwitchNotice ?? "")", targetMacDeviceId: normalizedTargetMacDeviceId, codex: codex)
-                throw error
-            }
-            codex.setCurrentTrustedMacDeviceId(effectiveTargetMacDeviceId)
-            codex.macScopedContextOverrideDeviceId = effectiveTargetMacDeviceId
-            prepareMacSwitchState(for: effectiveTargetMacDeviceId, codex: codex, loadCachedMessages: true)
-            restoreSelectedMacPresentationAfterFailedSwitch(codex: codex)
-            if codex.lastErrorMessage?.isEmpty ?? true {
-                codex.lastErrorMessage = codex.userFacingConnectFailureMessage(error)
-            } else if codex.lastErrorMessage == nil {
-                codex.lastErrorMessage = previousErrorMessage
-            }
-            macSwitchNotice = codex.lastErrorMessage
-            endMacSwitchContext(codex: codex)
-            logMacSwitchState("failed \(codex.lastErrorMessage ?? codex.userFacingConnectFailureMessage(error))", targetMacDeviceId: effectiveTargetMacDeviceId, codex: codex)
+    private func reconnectSelectedDevice(_ target: String, codex: CodexService) async throws {
+        try Task.checkCancellation()
+        guard codex.normalizedCurrentTrustedMacDeviceId == target else { throw CancellationError() }
+        let id = beginDeviceSwitch(to: target)
+        defer { finishDeviceSwitch(id) }
+        codex.connectionRecoveryState = .retrying(attempt: 0, message: "Reconnecting...")
+        await reconnectAsOnLaunch(codex: codex, selectedDevice: target)
+        try Task.checkCancellation()
+        guard deviceSwitchID == id else { throw CancellationError() }
+        guard codex.hasReadySession(for: target) else {
+            let error = CodexServiceError.invalidInput(codex.lastErrorMessage ?? CodexServiceError.disconnected.localizedDescription)
+            if !codex.shouldAutoReconnectOnForeground { macSwitchNotice = error.localizedDescription }
             throw error
+        }
+    }
+
+    private func beginDeviceSwitch(to target: String) -> UUID {
+        let id = UUID()
+        deviceSwitchID = id
+        switchingMacDeviceId = target
+        macSwitchNotice = nil
+        return id
+    }
+
+    private func finishDeviceSwitch(_ id: UUID) {
+        guard deviceSwitchID == id else { return }
+        deviceSwitchID = nil
+        switchingMacDeviceId = nil
+        restoreInterruptedQRPairing = nil
+    }
+
+    private func connectionDeadline(_ base: Duration, url: String, codex: CodexService) -> Duration {
+        guard let endpoint = URL(string: url), codex.canRetryDirectWebSocket(for: endpoint) else { return base }
+        // Allow the direct route its socket-opening interval when the system route times out.
+        return base + .seconds(12)
+    }
+
+    private func withDeviceSwitchDeadline<Value: Sendable>(
+        _ timeout: Duration,
+        timeoutError: any Error = CodexSecureTransportError.timedOut(String(localized: "The device did not respond. You can choose another device.")),
+        operation: @escaping @MainActor @Sendable () async throws -> Value
+    ) async throws -> Value {
+        try await withThrowingTaskGroup(of: Value.self) { group in
+            group.addTask { try await operation() }
+            group.addTask {
+                try await Task.sleep(for: timeout)
+                throw timeoutError
+            }
+            defer { group.cancelAll() }
+            guard let result = try await group.next() else { throw CancellationError() }
+            return result
         }
     }
 
     func switchToScannedMac(pairingPayload: CodexPairingQRPayload, codex: CodexService) async throws {
-        guard !isSwitchingMac else {
-            return
-        }
+        try Task.checkCancellation()
+        requestMacSwitchCancellation(codex: codex)
+        let id = beginDeviceSwitch(to: pairingPayload.macDeviceId)
+        defer { finishDeviceSwitch(id) }
 
-        isSwitchingMac = true
-        isCancellingMacSwitch = false
-        switchingMacDeviceId = pairingPayload.macDeviceId
-        macSwitchNotice = nil
-        defer {
-            isCancellingMacSwitch = false
-            switchingMacDeviceId = nil
-            isSwitchingMac = false
-        }
-
-        let previousCurrentTrustedMacDeviceId = codex.normalizedCurrentTrustedMacDeviceId
+        let previousDevice = codex.normalizedCurrentTrustedMacDeviceId
+        let previousMarker = codex.normalizedPreviousTrustedMacDeviceId
         let previousErrorMessage = codex.lastErrorMessage
         let previousRelaySessionSnapshot = captureRelaySessionSnapshot(from: codex)
+        let shouldRestoreConnection = codex.isSessionReady || codex.shouldAutoReconnectOnForeground
         codex.lastErrorMessage = nil
 
-        try await interruptRunningTurnsBeforeMacSwitchIfNeeded(codex: codex)
-        await stopAutoReconnectForManualScan(codex: codex)
-        codex.saveLocalState(for: previousCurrentTrustedMacDeviceId)
+        codex.saveLocalState(for: previousDevice)
         beginMacSwitchContext(pairingPayload.macDeviceId, codex: codex)
-        codex.rememberRelayPairing(pairingPayload)
-        prepareMacSwitchState(for: pairingPayload.macDeviceId, codex: codex, loadCachedMessages: false)
+        cancelReconnectWork(codex: codex)
+        restoreInterruptedQRPairing = { [self] in
+            codex.setCurrentTrustedMacDeviceId(previousDevice)
+            restoreRelaySessionSnapshot(previousRelaySessionSnapshot, to: codex)
+            if let previousMarker { codex.setPreviousTrustedMacDeviceId(previousMarker) }
+            else { codex.clearPreviousTrustedMacDeviceId() }
+            codex.macScopedContextOverrideDeviceId = previousDevice
+            prepareMacSwitchState(for: previousDevice, codex: codex, loadCachedMessages: true)
+            endMacSwitchContext(codex: codex)
+            codex.restoreTrustedPairPresentationState()
+            codex.shouldAutoReconnectOnForeground = shouldRestoreConnection && codex.hasReconnectCandidate
+            codex.lastErrorMessage = previousErrorMessage
+        }
 
         do {
-            try await connectWithAutoRecovery(
-                codex: codex,
-                performAutoRetry: true,
-                continueWhile: { !self.isCancellingMacSwitch },
-                serverURLProvider: { "\(pairingPayload.relay)/\(pairingPayload.sessionId)" }
-            )
-            endMacSwitchContext(codex: codex, persistThreadSnapshot: true)
-        } catch is CancellationError {
-            await finalizeCancelledMacSwitch(
-                previousCurrentTrustedMacDeviceId: previousCurrentTrustedMacDeviceId,
-                codex: codex
-            )
-            throw CancellationError()
-        } catch {
-            if isCancellingMacSwitch {
-                await finalizeCancelledMacSwitch(
-                    previousCurrentTrustedMacDeviceId: previousCurrentTrustedMacDeviceId,
-                    codex: codex
+            try Task.checkCancellation()
+            codex.rememberRelayPairing(pairingPayload)
+            prepareMacSwitchState(for: pairingPayload.macDeviceId, codex: codex, loadCachedMessages: false)
+            try await withDeviceSwitchDeadline(connectionDeadline(.seconds(20), url: pairingPayload.relay, codex: codex)) {
+                try await self.connectWithAutoRecovery(
+                    codex: codex, performAutoRetry: true,
+                    continueWhile: { self.deviceSwitchID == id },
+                    serverURLProvider: { "\(pairingPayload.relay)/\(pairingPayload.sessionId)" }
                 )
-                throw CancellationError()
             }
-            codex.setCurrentTrustedMacDeviceId(previousCurrentTrustedMacDeviceId)
-            restoreRelaySessionSnapshot(previousRelaySessionSnapshot, to: codex)
-            codex.macScopedContextOverrideDeviceId = previousCurrentTrustedMacDeviceId
-            prepareMacSwitchState(for: previousCurrentTrustedMacDeviceId, codex: codex, loadCachedMessages: true)
-            endMacSwitchContext(codex: codex)
-            if codex.lastErrorMessage?.isEmpty ?? true {
-                codex.lastErrorMessage = codex.userFacingConnectFailureMessage(error)
-            } else if codex.lastErrorMessage == nil {
-                codex.lastErrorMessage = previousErrorMessage
+            try Task.checkCancellation()
+            guard deviceSwitchID == id, codex.hasReadySession(for: pairingPayload.macDeviceId) else {
+                throw CodexServiceError.disconnected
             }
+            endMacSwitchContext(codex: codex, persistThreadSnapshot: true)
+        } catch {
+            guard deviceSwitchID == id else { throw CancellationError() }
+            let cancelled = Task.isCancelled || isCancellationLikeError(error)
+            let message = codex.lastErrorMessage ?? codex.userFacingConnectFailureMessage(error)
+            codex.disconnectImmediately()
+            restoreInterruptedQRPairing?()
+            if cancelled { throw CancellationError() }
+            codex.lastErrorMessage = message
+            macSwitchNotice = message
             throw error
         }
     }
 
-    func requestMacSwitchCancellation(codex: CodexService) async {
-        guard isSwitchingMac else {
+    func forgetDeviceAndConnectFallback(_ deviceId: String, codex: CodexService) async throws {
+        try Task.checkCancellation()
+        guard codex.normalizedCurrentTrustedMacDeviceId == deviceId else {
+            codex.forgetTrustedMac(deviceId: deviceId)
             return
         }
-
-        isCancellingMacSwitch = true
-        codex.shouldAutoReconnectOnForeground = false
-        codex.connectionRecoveryState = .idle
-        codex.cancelTrustedSessionResolve()
-        if codex.isConnecting || codex.isConnected || codex.isInitialized {
-            await codex.disconnect(preserveReconnectIntent: false)
+        requestMacSwitchCancellation(codex: codex)
+        cancelReconnectWork(codex: codex)
+        codex.forgetTrustedMac(deviceId: deviceId)
+        if let fallback = codex.normalizedCurrentTrustedMacDeviceId {
+            try await reconnectSelectedDevice(fallback, codex: codex)
         }
+    }
+
+    func requestMacSwitchCancellation(codex: CodexService) {
+        guard let id = deviceSwitchID else { return }
+        cancelReconnectWork(codex: codex)
+        restoreInterruptedQRPairing?()
+        finishDeviceSwitch(id)
     }
 
     // Centralizes reconnect sleeps so manual retry can interrupt stale foreground backoff quickly.
@@ -1044,7 +1061,6 @@ extension ContentViewModel {
             codex.loadThreadListSnapshot(for: macDeviceId)
             codex.loadMacScopedAIChangeSets(for: macDeviceId)
         }
-        // Manual switches wait for live sync before showing messages so stale per-Mac caches do not flash.
     }
 
     private func endMacSwitchContext(
@@ -1059,15 +1075,6 @@ extension ContentViewModel {
             codex.persistCurrentMacThreadListSnapshot()
         }
         codex.macScopedContextOverrideDeviceId = nil
-    }
-
-    // Keeps an explicit manual Mac selection durable even when the socket cannot reconnect yet.
-    private func restoreSelectedMacPresentationAfterFailedSwitch(codex: CodexService) {
-        if codex.secureConnectionState == .rePairRequired || codex.secureConnectionState == .updateRequired {
-            return
-        }
-
-        codex.restoreTrustedPairPresentationState()
     }
 
     // Emits redacted switch traces so manual Mac switching can be debugged from device logs.
@@ -1097,81 +1104,6 @@ extension ContentViewModel {
             .joined()
             .prefix(8)
             .description
-    }
-
-    private func interruptRunningTurnsBeforeMacSwitchIfNeeded(codex: CodexService) async throws {
-        guard codex.isConnected || codex.isInitialized else {
-            return
-        }
-
-        let runningCount = codex.runningThreadIDs.count
-        let protectedCount = codex.protectedRunningFallbackThreadIDs.count
-        let activeCount = codex.activeTurnIdByThread.count
-        guard runningCount > 0 || protectedCount > 0 || activeCount > 0 else {
-            return
-        }
-
-        logMacSwitchState(
-            "interrupt-running-start running=\(runningCount) protected=\(protectedCount) active=\(activeCount)",
-            targetMacDeviceId: switchingMacDeviceId,
-            codex: codex
-        )
-
-        do {
-            try await runMacSwitchInterruptPreflight(codex: codex)
-            logMacSwitchState("interrupt-running-finished", targetMacDeviceId: switchingMacDeviceId, codex: codex)
-        } catch is MacSwitchInterruptTimeout {
-            codex.lastErrorMessage = nil
-            logMacSwitchState("interrupt-running-timeout-continuing", targetMacDeviceId: switchingMacDeviceId, codex: codex)
-        } catch {
-            codex.lastErrorMessage = nil
-            logMacSwitchState(
-                "interrupt-running-failed-continuing \(codex.userFacingTurnErrorMessageForFooter(from: error) ?? String(describing: error))",
-                targetMacDeviceId: switchingMacDeviceId,
-                codex: codex
-            )
-        }
-    }
-
-    // Interrupting the old Mac is best-effort; stale run state must not block an explicit Mac switch.
-    private func runMacSwitchInterruptPreflight(codex: CodexService) async throws {
-        let timeoutNanoseconds = macSwitchInterruptTimeoutNanoseconds
-        try await withThrowingTaskGroup(of: Void.self) { group in
-            group.addTask { @MainActor in
-                try await codex.interruptAllRunningTurnsBeforeMacSwitch()
-            }
-            group.addTask {
-                try await Task.sleep(nanoseconds: timeoutNanoseconds)
-                throw MacSwitchInterruptTimeout()
-            }
-
-            do {
-                _ = try await group.next()
-                group.cancelAll()
-            } catch {
-                group.cancelAll()
-                throw error
-            }
-        }
-    }
-
-    private func finalizeCancelledMacSwitch(
-        previousCurrentTrustedMacDeviceId: String?,
-        codex: CodexService
-    ) async {
-        codex.lastErrorMessage = nil
-        codex.connectionRecoveryState = .idle
-        codex.shouldAutoReconnectOnForeground = false
-        codex.cancelTrustedSessionResolve()
-        await codex.disconnect(preserveReconnectIntent: false)
-        codex.setCurrentTrustedMacDeviceId(nil)
-        if let previousCurrentTrustedMacDeviceId {
-            codex.setPreviousTrustedMacDeviceId(previousCurrentTrustedMacDeviceId)
-        }
-        codex.clearSavedRelaySession()
-        codex.clearInMemoryMacScopedState()
-        endMacSwitchContext(codex: codex)
-        macSwitchNotice = String(localized: "Switch cancelled. Choose a device to reconnect.")
     }
 
     private func captureRelaySessionSnapshot(from codex: CodexService) -> RelaySessionSnapshot {

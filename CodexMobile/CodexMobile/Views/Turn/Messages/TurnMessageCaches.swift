@@ -337,7 +337,7 @@ enum FileChangeSystemRenderCache {
         parsesFullSource: Bool
     ) -> FileChangeRenderState {
         let summarySourceText = parsesFullSource ? sourceText : displayText
-        let summary = TurnFileChangeSummaryParser.parse(from: summarySourceText)
+        let summary = TurnFileChangeSummaryParser.parse(from: summarySourceText, includeDeclaredFiles: true)
         let actionEntries = summary?.entries.filter { $0.action != nil } ?? []
         // Large diff rows stay display-bounded on the timeline; full detail remains available on demand.
         let bodyText = actionEntries.isEmpty

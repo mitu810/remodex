@@ -208,34 +208,36 @@ extension CodexService {
 
     // Refreshes bridge-managed account + package metadata together for foreground/reconnect flows.
     func refreshBridgeManagedState(allowAvailableBridgeUpdatePrompt: Bool = false) async {
-        guard isConnected else {
-            applyGPTAccountConnectionFallback()
-            return
-        }
-
-        do {
-            let payload = try await fetchBridgeManagedStatusSnapshot()
-            applyBridgePackageStatus(
+        await refreshBridgeManagedAccount { payload in
+            self.applyBridgePackageStatus(
                 from: payload,
                 allowAvailableBridgeUpdatePrompt: allowAvailableBridgeUpdatePrompt
             )
-            applyBridgeManagedAccountSnapshot(from: payload)
-        } catch {
-            handleBridgeManagedAccountRefreshFailure()
         }
     }
 
     // Refreshes the bridge-owned account snapshot without ever fetching GPT tokens on iPhone.
     func refreshGPTAccountState() async {
+        await refreshBridgeManagedAccount()
+    }
+
+    private func refreshBridgeManagedAccount(applyPackage: ((IncomingParamsObject) -> Void)? = nil) async {
         guard isConnected else {
             applyGPTAccountConnectionFallback()
             return
         }
 
+        let connection = bridgeAccountConnection
         do {
-            let payload = try await fetchBridgeManagedStatusSnapshot()
+            let payload = try await fetchBridgeManagedStatusSnapshot(for: connection)
+            guard !Task.isCancelled, isConnected, bridgeAccountConnection == connection else { return }
+            if let deviceID = connection.deviceID {
+                recordManagedCredentialStatus(from: payload, for: deviceID)
+            }
+            applyPackage?(payload)
             applyBridgeManagedAccountSnapshot(from: payload)
         } catch {
+            guard !Task.isCancelled, isConnected, bridgeAccountConnection == connection else { return }
             handleBridgeManagedAccountRefreshFailure()
         }
     }
@@ -246,8 +248,26 @@ extension CodexService {
             return
         }
 
+        let connection = bridgeAccountConnection
         do {
-            let payload = try await fetchBridgeManagedStatusSnapshot()
+            let response = try? await sendRequest(
+                method: "desktop/bridge/versions", params: nil, expectedSecureDeviceID: connection.deviceID
+            )
+            let versionPayload = response?.result?.objectValue
+            let payload: IncomingParamsObject
+            if let versionPayload {
+                payload = versionPayload
+            } else {
+                payload = try await fetchBridgeManagedStatusSnapshot(for: connection)
+            }
+            guard !Task.isCancelled, isConnected, bridgeAccountConnection == connection else { return }
+            if let versionPayload {
+                bridgeVersionConnectionGeneration = connection.generation
+                relayInstalledVersion = versionPayload["relayVersion"]?.stringValue
+                managedRelayInstalledVersion = versionPayload["managedRelayVersion"]?.stringValue
+                relayCanInstallRelease = versionPayload["bridgeReleaseRepository"]?.stringValue == RemodexBridgeRelease.repository
+                    && versionPayload["relayCanInstallRelease"]?.boolValue == true
+            }
             applyBridgePackageStatus(
                 from: payload,
                 allowAvailableBridgeUpdatePrompt: allowAvailableBridgeUpdatePrompt
@@ -681,31 +701,31 @@ extension CodexService {
         syncPendingGPTLoginStateIfNeeded()
     }
 
-    private func fetchBridgeManagedStatusSnapshot() async throws -> IncomingParamsObject {
-        let deviceID = secureSession?.macDeviceId
-        let replayEpoch = lastAppliedBridgeReplayEpoch
+    private struct BridgeAccountConnection: Equatable {
+        let deviceID: String?
+        let replayEpoch: String?
+        let generation: Int
+    }
+
+    private var bridgeAccountConnection: BridgeAccountConnection {
+        BridgeAccountConnection(deviceID: secureSession?.macDeviceId, replayEpoch: lastAppliedBridgeReplayEpoch,
+                                generation: streamRecoveryConnectionGeneration)
+    }
+
+    private func fetchBridgeManagedStatusSnapshot(for connection: BridgeAccountConnection) async throws -> IncomingParamsObject {
+        func read(_ method: String) async throws -> IncomingParamsObject {
+            try Task.checkCancellation()
+            guard isConnected, bridgeAccountConnection == connection else { throw CodexServiceError.disconnected }
+            let response = try await sendRequest(method: method, params: nil, expectedSecureDeviceID: connection.deviceID)
+            guard let payload = response.result?.objectValue else {
+                throw CodexServiceError.invalidResponse("bridge account status response missing payload")
+            }
+            return payload
+        }
         do {
-            let response = try await sendRequest(
-                method: "account/status/read", params: nil, expectedSecureDeviceID: deviceID
-            )
-            guard let payload = response.result?.objectValue else {
-                throw CodexServiceError.invalidResponse("bridge account status response missing payload")
-            }
-            if let deviceID, lastAppliedBridgeReplayEpoch == replayEpoch {
-                recordManagedCredentialStatus(payload["managedCredentialStatus"]?.objectValue, for: deviceID)
-            }
-            return payload
+            return try await read("account/status/read")
         } catch {
-            let response = try await sendRequest(
-                method: "getAuthStatus", params: nil, expectedSecureDeviceID: deviceID
-            )
-            guard let payload = response.result?.objectValue else {
-                throw CodexServiceError.invalidResponse("bridge account status response missing payload")
-            }
-            if let deviceID, lastAppliedBridgeReplayEpoch == replayEpoch {
-                recordManagedCredentialStatus(payload["managedCredentialStatus"]?.objectValue, for: deviceID)
-            }
-            return payload
+            return try await read("getAuthStatus")
         }
     }
 

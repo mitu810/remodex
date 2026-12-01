@@ -120,6 +120,45 @@ final class CodexStatusTests: XCTestCase {
         XCTAssertFalse(service.shouldAutoRefreshUsageStatus(threadId: "thread-new"))
     }
 
+    func testNativeTokenUsageUsesLastSnapshotImmediatelyAfterCompaction() {
+        let service = makeService()
+        service.handleIncomingRPCMessage(RPCMessage(
+            method: "thread/tokenUsage/updated",
+            params: .object([
+                "threadId": .string("compacted"),
+                "turnId": .string("turn-1"),
+                "tokenUsage": .object([
+                    "last": .object(["totalTokens": .integer(1_200)]),
+                    "total": .object(["totalTokens": .integer(900_000)]),
+                    "modelContextWindow": .integer(100_000),
+                ]),
+            ])
+        ))
+        XCTAssertEqual(service.contextWindowUsageByThread["compacted"], ContextWindowUsage(tokensUsed: 1_200, tokenLimit: 100_000))
+    }
+
+    func testCompactionCompletionReadsUsageAndKeepsANewerLiveSnapshot() async {
+        let service = makeService()
+        service.isConnected = true
+        let read = expectation(description: "Read context usage after the completed compaction item")
+        let newer = ContextWindowUsage(tokensUsed: 1_200, tokenLimit: 100_000)
+        service.requestTransportOverride = { method, params in
+            XCTAssertEqual(method, "thread/contextWindow/read")
+            XCTAssertEqual(params?.objectValue?["threadId"]?.stringValue, "compacted")
+            service.contextWindowUsageByThread["compacted"] = newer
+            read.fulfill()
+            return RPCMessage(id: .integer(1), result: .object([
+                "usage": .object(["tokensUsed": .integer(90_000), "tokenLimit": .integer(100_000)]),
+            ]))
+        }
+        service.handleIncomingRPCMessage(RPCMessage(method: "item/completed", params: .object([
+            "threadId": .string("compacted"), "turnId": .string("turn-1"),
+            "item": .object(["id": .string("compact-1"), "type": .string("contextCompaction")]),
+        ])))
+        await fulfillment(of: [read], timeout: 2)
+        XCTAssertEqual(service.contextWindowUsageByThread["compacted"], newer)
+    }
+
     func testExtractContextWindowUsageFromTokenCountPayloadPrefersLastUsage() {
         let usage = extractContextWindowUsageFromTokenCountPayload([
             "info": .object([

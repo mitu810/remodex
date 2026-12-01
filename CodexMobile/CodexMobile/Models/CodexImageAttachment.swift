@@ -5,6 +5,7 @@
 // Depends on: Foundation
 
 import Foundation
+import CryptoKit
 
 struct CodexImageAttachment: Identifiable, Codable, Hashable, Sendable {
     let id: String
@@ -114,6 +115,10 @@ struct CodexImageAttachment: Identifiable, Codable, Hashable, Sendable {
         !thumbnailBase64JPEG.isEmpty || normalizedPayloadDataURL != nil
     }
 
+    nonisolated var hasFullResolutionPayload: Bool {
+        normalizedPayloadDataURL != nil
+    }
+
     nonisolated var isElidedHistoryPlaceholder: Bool {
         normalizedSourceURL == "remodex://history-image-elided"
     }
@@ -126,16 +131,40 @@ struct CodexImageAttachment: Identifiable, Codable, Hashable, Sendable {
         return digest.utf8.count == 64 && digest.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
     }
 
+    nonisolated static func historyImageReference(mimeType: String, data: Data, fileName: String) -> String {
+        var hash = SHA256()
+        hash.update(data: Data(mimeType.utf8))
+        hash.update(data: data)
+        let digest = hash.finalize().map { String(format: "%02x", $0) }.joined()
+        return "remodex://history-image/\(digest)/\(fileName)"
+    }
+
     nonisolated static func mergingHistory(_ existing: [Self], with incoming: [Self]) -> [Self] {
         if existing.isEmpty { return incoming }
         guard existing.count == incoming.count else { return existing }
         return zip(existing, incoming).map { saved, updated in
-            if saved.isElidedHistoryPlaceholder,
-               updated.hasPreviewPayload || updated.sourceURL.map(isHistoryImageReference) == true {
-                return updated
-            }
-            return saved
+            let updatedSource = updated.normalizedSourceURL
+            let updatedHasRemoteOriginal = updatedSource.map(isHistoryImageReference) == true
+                || RemoteHostPath.projectPath(updatedSource) != nil
+            guard !saved.hasFullResolutionPayload,
+                  updated.hasFullResolutionPayload || (updatedHasRemoteOriginal && saved.normalizedSourceURL != updatedSource)
+            else { return saved }
+            return Self(
+                id: saved.id,
+                thumbnailBase64JPEG: updated.thumbnailBase64JPEG.isEmpty ? saved.thumbnailBase64JPEG : updated.thumbnailBase64JPEG,
+                payloadDataURL: updated.payloadDataURL,
+                sourceURL: updatedSource,
+                fileName: updated.fileName ?? saved.fileName
+            )
         }
+    }
+
+    nonisolated var workspaceImagePath: String? {
+        guard let source = sourceURL else { return nil }
+        if Self.isHistoryImageReference(source) || RemoteHostPath.projectPath(source) != nil {
+            return source
+        }
+        return URL(string: source).flatMap(RemoteHostPath.linkDestination(_:))
     }
 
     nonisolated var displayFileName: String? {

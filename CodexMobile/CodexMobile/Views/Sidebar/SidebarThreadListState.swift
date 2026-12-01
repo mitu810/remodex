@@ -1,7 +1,7 @@
 // FILE: SidebarThreadListState.swift
-// Purpose: Pure state helpers for sidebar project previews, subagent hierarchy, and expansion.
+// Purpose: Pure state helpers for sidebar project previews and expansion.
 // Layer: Sidebar UI state
-// Exports: SidebarProjectThreadPreviewState, SidebarSubagentHierarchy, SidebarProjectExpansionState
+// Exports: SidebarProjectThreadPreviewState, SidebarProjectExpansionState
 // Depends on: Foundation, CodexThread, SidebarThreadGroup
 
 import Foundation
@@ -51,7 +51,7 @@ enum SidebarProjectThreadPreviewState {
         )
     }
 
-    // Root order matches the sidebar tree order, so previewing keeps parent/subagent layout stable.
+    // Child conversations are reached through their parent timeline card.
     static func rootThreads(in groupThreads: [CodexThread]) -> [CodexThread] {
         let groupThreadIDs = Set(groupThreads.map(\.id))
         return groupThreads.filter { thread in
@@ -115,29 +115,6 @@ enum SidebarProjectThreadPreviewState {
         }
 
         return currentThread.id
-    }
-}
-
-struct SidebarSubagentHierarchy {
-    let rootThreads: [CodexThread]
-    let childrenByParentID: [String: [CodexThread]]
-
-    init(groupThreads: [CodexThread]) {
-        let threadsByID = Dictionary(uniqueKeysWithValues: groupThreads.map { ($0.id, $0) })
-        var childrenByParentID: [String: [CodexThread]] = [:]
-        var rootThreads: [CodexThread] = []
-
-        for thread in groupThreads {
-            if let parentThreadID = thread.parentThreadId,
-               threadsByID[parentThreadID] != nil {
-                childrenByParentID[parentThreadID, default: []].append(thread)
-            } else {
-                rootThreads.append(thread)
-            }
-        }
-
-        self.rootThreads = rootThreads
-        self.childrenByParentID = childrenByParentID
     }
 }
 

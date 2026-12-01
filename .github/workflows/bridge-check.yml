@@ -44,6 +44,10 @@ jobs:
         working-directory: phodex-bridge
         run: npm ci --ignore-scripts
 
+      - name: Check bridge JavaScript syntax
+        working-directory: phodex-bridge
+        run: npm run lint
+
       - name: Verify bridge entrypoints load
         working-directory: phodex-bridge
         run: |
@@ -85,6 +89,10 @@ jobs:
       - name: Install relay dependencies
         working-directory: relay
         run: npm ci --ignore-scripts
+
+      - name: Check relay JavaScript syntax
+        working-directory: relay
+        run: npm run lint
 
       - name: Run relay tests
         working-directory: relay

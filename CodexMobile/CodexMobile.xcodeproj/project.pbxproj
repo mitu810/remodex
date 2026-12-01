@@ -11,6 +11,7 @@
 		11A2B3C4D5E6F708192A3B4C /* TurnFileAutocompleteTokenTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 11A2B3C4D5E6F708192A3B4D /* TurnFileAutocompleteTokenTests.swift */; };
 		1BF7B512D49503A3C3290F00 /* BridgeMenuBarStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3A1FC345ADD350213550F36C /* BridgeMenuBarStore.swift */; };
 		1DB06CCC628601FAF334C9B2 /* RemodexWidget.appex in Embed App Extensions */ = {isa = PBXBuildFile; fileRef = C31FD4BBF43CBB431839BBF8 /* RemodexWidget.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
+		EAF39718832D4AD4B58F98A1 /* Localizable.strings in Resources */ = {isa = PBXBuildFile; fileRef = EAF39718832D4AD4B58F98A2 /* Localizable.strings */; };
 		22B3C4D5E6F708192A3B4C5D /* CodexFuzzyFileSearchDecodeTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 22B3C4D5E6F708192A3B4C5E /* CodexFuzzyFileSearchDecodeTests.swift */; };
 		2A6D4B8C1E3F507192A4B6C8 /* CodexStatusTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2A6D4B8C1E3F507192A4B6C9 /* CodexStatusTests.swift */; };
 		309A8DBD0FC5466F217D2793 /* Foundation.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 9A37794F4B32C1952A3770E0 /* Foundation.framework */; };
@@ -161,6 +162,7 @@
 		7A1B2C3D4E5F60718293A4B6 /* CodexThreadRuntimeOverrideTests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = CodexThreadRuntimeOverrideTests.swift; sourceTree = "<group>"; };
 		7D4F2A91C8E64B3DA5F67002 /* CodexThreadGitControlScopeTests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = CodexThreadGitControlScopeTests.swift; sourceTree = "<group>"; };
 		821C46F274E62AA48DE694F4 /* RemodexWidgetBundle.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = RemodexWidgetBundle.swift; sourceTree = "<group>"; };
+		EAF39718832D4AD4B58F98A3 /* zh-Hans */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = "zh-Hans"; path = "zh-Hans.lproj/Localizable.strings"; sourceTree = "<group>"; };
 		8B4A2F5E7D1C4B9AA1234568 /* TurnComposerAttachmentIntakePlanTests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = TurnComposerAttachmentIntakePlanTests.swift; sourceTree = "<group>"; };
 		8CE11223A4B5C6D7E8F90124 /* SidebarRunBadgePerformanceTests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = SidebarRunBadgePerformanceTests.swift; sourceTree = "<group>"; };
 		8D1F2A3B4C5D6E7F8091A2B4 /* CodexServiceConnectionErrorTests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = CodexServiceConnectionErrorTests.swift; sourceTree = "<group>"; };
@@ -374,6 +376,7 @@
 				AAB2091CCBD8647AD8C4CE46 /* Info.plist */,
 				F83CF468ACB7D025235894CC /* RemodexWidget.entitlements */,
 				1C818F3EC0291EF8B6E5B541 /* Assets.xcassets */,
+				EAF39718832D4AD4B58F98A2 /* Localizable.strings */,
 			);
 			path = RemodexWidget;
 			sourceTree = SOURCE_ROOT;
@@ -653,6 +656,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				86E3342F83DA4ED868E87BF2 /* Assets.xcassets in Resources */,
+				EAF39718832D4AD4B58F98A1 /* Localizable.strings in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -785,6 +789,17 @@
 			targetProxy = E2BB2694093FF25EF91584CB /* PBXContainerItemProxy */;
 		};
 /* End PBXTargetDependency section */
+
+/* Begin PBXVariantGroup section */
+		EAF39718832D4AD4B58F98A2 /* Localizable.strings */ = {
+			isa = PBXVariantGroup;
+			children = (
+				EAF39718832D4AD4B58F98A3 /* zh-Hans */,
+			);
+			name = Localizable.strings;
+			sourceTree = "<group>";
+		};
+/* End PBXVariantGroup section */
 
 /* Begin XCBuildConfiguration section */
 		3B2D3DD83907B1945F87BD57 /* Release */ = {

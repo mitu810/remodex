@@ -46,11 +46,15 @@ nonisolated struct AssistantMarkdownImageReference: Identifiable, Equatable {
     let id: String
     let path: String
     let altText: String
+    let historyThreadId: String?
+    let historyItemId: String?
 
-    init(path: String, altText: String, occurrenceIndex: Int) {
+    init(path: String, altText: String, occurrenceIndex: Int, historyThreadId: String? = nil, historyItemId: String? = nil) {
         self.id = "\(occurrenceIndex)|\(path)"
         self.path = path
         self.altText = altText
+        self.historyThreadId = historyThreadId
+        self.historyItemId = historyItemId
     }
 
     var fileName: String {
@@ -77,6 +81,9 @@ nonisolated struct AssistantMarkdownImageReference: Identifiable, Equatable {
     // that `workspace/readImage` will reject on tap.
     func canPreview(currentWorkingDirectory: String?) -> Bool {
         if isTemporaryScreenshotImage || isCodexGeneratedImage || CodexImageAttachment.isHistoryImageReference(path) {
+            return true
+        }
+        if historyThreadId != nil, RemoteHostPath.projectPath(path) != nil {
             return true
         }
 

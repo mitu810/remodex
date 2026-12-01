@@ -14,9 +14,6 @@ struct SidebarThreadRowView: View {
     let runBadgeState: CodexThreadRunBadgeState?
     let isPinned: Bool
     let pinnedProjectLabel: String?
-    let childSubagentCount: Int
-    let isSubagentExpanded: Bool
-    let onToggleSubagents: (() -> Void)?
     let onTap: () -> Void
     var onRename: ((String) -> Void)? = nil
     var onPinToggle: (() -> Void)? = nil
@@ -134,8 +131,6 @@ struct SidebarThreadRowView: View {
                     .background(Color.orange.opacity(0.12), in: Capsule())
             }
 
-            expansionToggleButton
-
             SidebarThreadSourceLabel(thread: thread, pointSize: 17)
 
             SidebarThreadStatusIcon(thread: thread, pointSize: 17)
@@ -177,30 +172,12 @@ struct SidebarThreadRowView: View {
 
     private var subagentTrailingMeta: some View {
         HStack(spacing: 4) {
-            expansionToggleButton
-
             SidebarThreadSourceLabel(thread: thread, pointSize: 17)
 
             SidebarThreadStatusIcon(thread: thread, pointSize: 17)
         }
     }
 
-    // MARK: - Shared
-
-    @ViewBuilder
-    private var expansionToggleButton: some View {
-        if childSubagentCount > 0, let onToggleSubagents {
-            HapticButton(action: onToggleSubagents) {
-                RemodexIcon.image(systemName: isSubagentExpanded ? "chevron.down" : "chevron.right")
-                    .font(AppFont.system(size: 15, weight: .semibold))
-                    .foregroundStyle(.secondary)
-                    .frame(width: 22, height: 22)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel(isSubagentExpanded ? "Collapse subagents" : "Expand subagents")
-        }
-    }
 }
 
 // MARK: - Subagent name label (isolates CodexService observation)

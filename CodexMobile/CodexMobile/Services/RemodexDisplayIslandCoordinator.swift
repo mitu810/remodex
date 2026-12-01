@@ -4,9 +4,121 @@
 
 import ActivityKit
 import Foundation
+import Observation
+
+struct RemodexDisplayIslandReasoning {
+    let turnId: String?
+    let itemId: String?
+    let runGeneration: Int
+    let orderIndex: Int
+    var partIndex: Int?
+    var text: String
+}
+
+extension CodexService {
+    // Timeline thinking rows can also contain raw reasoning. Only protocol summary
+    // fields and summary events reach this transient Live Activity cache.
+    func recordDisplayIslandReasoning(
+        threadId: String,
+        turnId: String?,
+        itemId: String?,
+        partIndex: Int?,
+        text: String,
+        isSnapshot: Bool
+    ) {
+        let activeTurnId = activeTurnIdByThread[threadId]
+        guard threadHasActiveOrRunningTurn(threadId),
+              activeTurnId == nil || turnId == activeTurnId,
+              turnTerminalState(for: turnId, threadId: threadId) == nil,
+              !text.isEmpty else { return }
+
+        let timeline = timelineState(for: threadId)
+        let generation = runStartGenerationByThread[threadId] ?? 0
+        let incomingText = RemodexDisplayIslandText.boundedPrefix(text)
+        if var previous = timeline.displayIslandReasoning,
+           previous.runGeneration == generation,
+           previous.itemId == itemId,
+           previous.turnId == nil || previous.turnId == turnId {
+            guard isSnapshot || previous.partIndex != nil else { return }
+            if let partIndex, let previousPartIndex = previous.partIndex,
+               partIndex < previousPartIndex { return }
+            let next = if isSnapshot || previous.partIndex != partIndex {
+                incomingText
+            } else if previous.text.utf8.count >= RemodexDisplayIslandText.sourceByteLimit - 3 {
+                previous.text
+            } else {
+                RemodexDisplayIslandText.boundedPrefix(
+                    mergeAssistantDelta(existingText: previous.text, incomingDelta: incomingText)
+                )
+            }
+            guard previous.text != next || previous.partIndex != partIndex else { return }
+            previous.partIndex = partIndex
+            previous.text = next
+            timeline.displayIslandReasoning = previous
+            return
+        }
+
+        // Use row order when a reasoning item already exists, including late
+        // summary snapshots. Otherwise reserve its place before the row flush.
+        let orderIndex = itemId.flatMap { itemId in
+            timeline.renderSnapshot.messages.reversed().prefix(64).first {
+                $0.kind == .thinking && $0.itemId == itemId && $0.turnId == turnId
+            }?.orderIndex
+        } ?? CodexMessageOrderCounter.next()
+        if let previous = timeline.displayIslandReasoning,
+           previous.runGeneration == generation,
+           previous.turnId == turnId,
+           previous.orderIndex > orderIndex { return }
+        timeline.displayIslandReasoning = RemodexDisplayIslandReasoning(
+            turnId: turnId,
+            itemId: itemId,
+            runGeneration: generation,
+            orderIndex: orderIndex,
+            partIndex: partIndex,
+            text: incomingText
+        )
+    }
+}
+
+private enum RemodexDisplayIslandText {
+    static let sourceByteLimit = 768
+    private static let previewByteLimit = 160
+
+    static func boundedPrefix(_ text: String, byteLimit: Int = sourceByteLimit) -> String {
+        let bytes = text.utf8
+        var end = bytes.index(bytes.startIndex, offsetBy: byteLimit, limitedBy: bytes.endIndex) ?? bytes.endIndex
+        while end != bytes.endIndex, (bytes[end] & 0xC0) == 0x80 {
+            end = bytes.index(before: end)
+        }
+        return String(decoding: bytes[..<end], as: UTF8.self)
+    }
+
+    static func preview(from text: String) -> String? {
+        let prefix = boundedPrefix(text)
+            .replacingOccurrences(of: #"(?s)<!--.*?(?:-->|$)"#, with: "", options: .regularExpression)
+            .replacingOccurrences(of: #"(?ms)^[ \t]*(```|~~~).*?(?:^[ \t]*\1[^\n]*(?:\n|\z)|\z)"#, with: "", options: .regularExpression)
+            .replacingOccurrences(of: #"!?\[([^\]\n]*)\]\([^\n)]*(?:\)|$)"#, with: "$1", options: .regularExpression)
+        let candidate = prefix.split(whereSeparator: \.isNewline)
+            .map {
+                $0.replacingOccurrences(of: #"^\s*(?:#{1,6}\s+|>\s*|[-+•]\s+)"#, with: "", options: .regularExpression)
+            }
+            .joined(separator: " ")
+        let attributed = try? AttributedString(
+            markdown: candidate,
+            options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)
+        )
+        let plainText = attributed.map { String($0.characters) } ?? candidate
+        let compact = plainText.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        let excerpt = boundedPrefix(compact, byteLimit: previewByteLimit)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard excerpt.contains(where: { $0.isLetter || $0.isNumber || $0.isSymbol }) else { return nil }
+        return excerpt == compact ? excerpt : "\(excerpt)…"
+    }
+}
 
 struct RemodexDisplayIslandSnapshot: Equatable {
     let runningConversations: [RemodexDisplayIslandConversation]
+    let runningConversationCount: Int
     let completedConversations: [RemodexDisplayIslandConversation]
     let failedConversations: [RemodexDisplayIslandConversation]
     let nextExpirationDate: Date?
@@ -20,6 +132,7 @@ struct RemodexDisplayIslandSnapshot: Equatable {
 final class RemodexDisplayIslandCoordinator {
     private static let maxDisplayedConversations = CodexRunCompletionEvent.maxRetainedPerResult
     private static let syncDelayNanoseconds: UInt64 = 350_000_000
+    private static let previewSyncDelayNanoseconds: UInt64 = 2_000_000_000
     private static let completedLifetime: TimeInterval = 5 * 60
     private static let failedLifetime: TimeInterval = 15 * 60
     private static let defaultStaleInterval: TimeInterval = 30 * 60
@@ -33,7 +146,12 @@ final class RemodexDisplayIslandCoordinator {
     private var lastSnapshot: RemodexDisplayIslandSnapshot?
     private var lastActivityStaleDate: Date?
     private var scheduledSyncTask: Task<Void, Never>?
+    private var previewSyncTask: Task<Void, Never>?
     private var timedSyncTask: Task<Void, Never>?
+    private var observedTimelineIDs: Set<ObjectIdentifier> = []
+    private var timelineObservationGeneration = 0
+    private var isSyncing = false
+    private var syncRequestedWhileApplying = false
 
     private var runningStartedAtByThread: [String: Date] = [:]
     private var runningLastSeenAtByThread: [String: Date] = [:]
@@ -65,21 +183,52 @@ final class RemodexDisplayIslandCoordinator {
         }
     }
 
-    func timelineFingerprint(codex: CodexService) -> String {
-        currentRunningThreadIDs(codex: codex)
-            .sorted()
-            .map { threadId in
-                let snapshot = codex.timelineState(for: threadId).renderSnapshot
-                return "\(threadId):\(snapshot.timelineChangeToken):\(runningState(for: threadId, codex: codex).rawValue)"
+    // Sampling streamed content here keeps timeline changes out of the root
+    // SwiftUI body. Rearming after publication coalesces bursts into one update.
+    private func observeRunningTimelines(codex: CodexService) {
+        let timelines = currentRunningThreadIDs(codex: codex).map { codex.timelineState(for: $0) }
+        let identities = Set(timelines.map(ObjectIdentifier.init))
+        guard identities != observedTimelineIDs else { return }
+        observedTimelineIDs = identities
+        timelineObservationGeneration += 1
+        guard !timelines.isEmpty else { return }
+        let generation = timelineObservationGeneration
+        withObservationTracking {
+            for timeline in timelines {
+                _ = timeline.renderSnapshot.timelineChangeToken
+                _ = timeline.displayIslandReasoning
             }
-            .joined(separator: "|")
+        } onChange: { [weak self, weak codex] in
+            Task { @MainActor [weak self, weak codex] in
+                guard let self, let codex, self.timelineObservationGeneration == generation else { return }
+                self.observedTimelineIDs.removeAll()
+                self.previewSyncTask = Task { @MainActor [weak self, weak codex] in
+                    try? await Task.sleep(nanoseconds: Self.previewSyncDelayNanoseconds)
+                    guard !Task.isCancelled, let self, let codex else { return }
+                    self.previewSyncTask = nil
+                    await self.performSync(codex: codex)
+                }
+            }
+        }
     }
 
     private func performSync(codex: CodexService) async {
-        let now = Date()
-        let snapshot = makeReconciledSnapshot(codex: codex, now: now)
-        scheduleNextTimedSyncIfNeeded(codex: codex, snapshot: snapshot, now: now)
-        await apply(snapshot: snapshot, now: now)
+        guard !isSyncing else {
+            syncRequestedWhileApplying = true
+            return
+        }
+        isSyncing = true
+        defer { isSyncing = false }
+        repeat {
+            syncRequestedWhileApplying = false
+            previewSyncTask?.cancel()
+            previewSyncTask = nil
+            observeRunningTimelines(codex: codex)
+            let now = Date()
+            let snapshot = makeReconciledSnapshot(codex: codex, now: now)
+            await apply(snapshot: snapshot, now: now)
+            scheduleNextTimedSyncIfNeeded(codex: codex, snapshot: snapshot, now: now)
+        } while syncRequestedWhileApplying
     }
 
     // Reconciles transient run/outcome caches before producing ActivityKit content.
@@ -111,13 +260,16 @@ final class RemodexDisplayIslandCoordinator {
 
         // A terminal state or banner may come from history. Only the shared,
         // admitted completion events can produce a new Live Activity outcome.
-        codex.recentRunCompletionEventsByThread = codex.recentRunCompletionEventsByThread.filter { threadId, event in
+        let recentCompletions = codex.recentRunCompletionEventsByThread.filter { threadId, event in
             let expectedState: CodexTurnTerminalState = event.result == .completed ? .completed : .failed
             return visibleThreadIDs.contains(threadId)
                 && !currentRunningIDs.contains(threadId)
                 && !activeThreadIDs.contains(threadId)
                 && (terminalStates[threadId] == nil || terminalStates[threadId] == expectedState)
                 && now.timeIntervalSince(event.receivedAt) < outcomeLifetime(for: event.result)
+        }
+        if recentCompletions != codex.recentRunCompletionEventsByThread {
+            codex.recentRunCompletionEventsByThread = recentCompletions
         }
     }
 
@@ -164,11 +316,13 @@ final class RemodexDisplayIslandCoordinator {
                 }
                 return now.timeIntervalSince(runningStartedAt) < Self.maxRunningRowLifetime
             }
-            .compactMap { threadId in
-                conversation(
+            .compactMap { threadId -> RemodexDisplayIslandConversation? in
+                let (state, preview) = runningPresentation(for: threadId, codex: codex)
+                return conversation(
                     threadId: threadId,
-                    state: runningState(for: threadId, codex: codex),
+                    state: state,
                     runningStartedAt: runningStartedAtByThread[threadId],
+                    preview: preview,
                     codex: codex
                 )
             }
@@ -189,6 +343,7 @@ final class RemodexDisplayIslandCoordinator {
 
         return RemodexDisplayIslandSnapshot(
             runningConversations: Array(runningConversations.prefix(Self.maxDisplayedConversations)),
+            runningConversationCount: runningConversations.count,
             completedConversations: Array(completedConversations.prefix(Self.maxDisplayedConversations)),
             failedConversations: Array(failedConversations.prefix(Self.maxDisplayedConversations)),
             nextExpirationDate: nextExpirationDate(codex: codex, now: now, currentRunningIDs: currentRunningIDs)
@@ -214,35 +369,74 @@ final class RemodexDisplayIslandCoordinator {
         return [activeThreadId]
     }
 
-    private func runningState(for threadId: String, codex: CodexService) -> RemodexDisplayIslandConversationState {
-        let messages = codex.timelineState(for: threadId).renderSnapshot.messages
-        let isFinalAnswerStreaming = messages.contains { message in
-            message.role == .assistant
-                && message.kind == .chat
-                && message.isStreaming
-                && message.assistantPhase == "final_answer"
-                && !message.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    private func runningPresentation(
+        for threadId: String,
+        codex: CodexService
+    ) -> (RemodexDisplayIslandConversationState, RemodexDisplayIslandConversation.Preview?) {
+        let timeline = codex.timelineState(for: threadId)
+        let turnId = codex.activeTurnIdByThread[threadId]
+        var reasoning = timeline.displayIslandReasoning
+        if let candidate = reasoning,
+           candidate.runGeneration != (codex.runStartGenerationByThread[threadId] ?? 0)
+            || (turnId != nil && candidate.turnId != nil && candidate.turnId != turnId)
+            || codex.turnTerminalState(for: candidate.turnId, threadId: threadId) != nil {
+            reasoning = nil
         }
-        return isFinalAnswerStreaming ? .finishing : .running
+
+        var response: (text: String, orderIndex: Int)?
+        var state = RemodexDisplayIslandConversationState.running
+        for message in timeline.renderSnapshot.messages.reversed().prefix(64) {
+            if message.role == .user {
+                if reasoning.map({ $0.orderIndex <= message.orderIndex }) == true {
+                    reasoning = nil
+                }
+                break
+            }
+            guard message.role == .assistant && message.kind == .chat else { continue }
+            if let turnId {
+                guard message.turnId == turnId || (message.turnId == nil && message.isStreaming) else { continue }
+            } else {
+                // The per-thread fallback may precede discovery of the turn ID.
+                // Streaming rows are live even if the freshly opened turn is empty.
+                guard message.isStreaming
+                    || (message.turnId == nil && message.createdAt >= (runningStartedAtByThread[threadId] ?? .distantFuture))
+                else { continue }
+            }
+            if message.isStreaming, message.assistantPhase == "final_answer", !message.text.isEmpty {
+                state = .finishing
+            }
+            if response == nil, let text = RemodexDisplayIslandText.preview(from: message.text) {
+                response = (text, message.orderIndex)
+            }
+        }
+
+        if let reasoning, reasoning.orderIndex > (response?.orderIndex ?? Int.min),
+           let text = RemodexDisplayIslandText.preview(from: reasoning.text) {
+            return (state, .init(source: .reasoning, text: text))
+        }
+        return (state, response.map { .init(source: .response, text: $0.text) })
     }
 
     private func conversation(
         threadId: String,
         state: RemodexDisplayIslandConversationState,
         runningStartedAt: Date? = nil,
+        preview: RemodexDisplayIslandConversation.Preview? = nil,
         codex: CodexService
     ) -> RemodexDisplayIslandConversation? {
         let thread = codex.threads.first { $0.id == threadId }
         let rawTitle = thread?.displayTitle ?? CodexThread.defaultDisplayTitle
-        let title = rawTitle.trimmingCharacters(in: .whitespacesAndNewlines)
-        let detail = detail(for: thread)
+        let title = RemodexDisplayIslandText.boundedPrefix(rawTitle, byteLimit: 112)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let detail = RemodexDisplayIslandText.boundedPrefix(detail(for: thread), byteLimit: 48)
 
         return RemodexDisplayIslandConversation(
             id: threadId,
             title: title.isEmpty ? CodexThread.defaultDisplayTitle : title,
             detail: detail,
             state: state.rawValue,
-            runningStartedAt: runningStartedAt
+            runningStartedAt: runningStartedAt,
+            preview: preview
         )
     }
 
@@ -357,13 +551,24 @@ final class RemodexDisplayIslandCoordinator {
             return
         }
 
+        var state = RemodexDisplayIslandAttributes.ContentState(
+            runningConversations: snapshot.runningConversations,
+            completedConversations: snapshot.completedConversations,
+            failedConversations: snapshot.failedConversations,
+            updatedAt: now,
+            runningConversationCount: snapshot.runningConversationCount
+        )
+        // ActivityKit allows 4 KB for attributes and content combined. Preserve
+        // statuses if escaped text or multiple concurrent runs fill the budget.
+        if state.runningConversations.contains(where: { $0.preview != nil }),
+           let encodedState = try? JSONEncoder().encode(state),
+           encodedState.count > 3_500 {
+            for index in state.runningConversations.indices {
+                state.runningConversations[index].preview = nil
+            }
+        }
         let content = ActivityContent(
-            state: RemodexDisplayIslandAttributes.ContentState(
-                runningConversations: snapshot.runningConversations,
-                completedConversations: snapshot.completedConversations,
-                failedConversations: snapshot.failedConversations,
-                updatedAt: now
-            ),
+            state: state,
             staleDate: staleDate
         )
 

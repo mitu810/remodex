@@ -59,10 +59,10 @@ enum AppEnvironment {
     // Legal links shown in the paywall footer and Settings.
     // Keep these pointed at a public source-of-truth until the website serves dedicated legal routes.
     static let privacyPolicyURL = URL(
-        string: "https://github.com/Emanuele-web04/remodex/blob/main/Legal/PRIVACY_POLICY.md"
+        string: "https://github.com/mitu810/remodex/blob/main/Legal/PRIVACY_POLICY.md"
     )!
     static let termsOfUseURL = URL(
-        string: "https://github.com/Emanuele-web04/remodex/blob/main/Legal/TERMS_OF_USE.md"
+        string: "https://github.com/mitu810/remodex/blob/main/Legal/TERMS_OF_USE.md"
     )!
 
     // Powers in-app feedback actions so every entry point targets the same inbox.
@@ -92,6 +92,21 @@ enum AppEnvironment {
         }
         components.queryItems = queryItems
         return components.url!
+    }
+
+    static func appVersionSummary() -> String {
+        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
+        let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String
+        switch (version, build) {
+        case let (version?, build?):
+            return "\(version) (\(build))"
+        case let (version?, nil):
+            return version
+        case let (nil, build?):
+            return "build \(build)"
+        default:
+            return "unknown"
+        }
     }
 }
 
@@ -185,18 +200,4 @@ private extension AppEnvironment {
         return "\(threadId.prefix(8))...\(threadId.suffix(4))"
     }
 
-    static func appVersionSummary() -> String {
-        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
-        let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String
-        switch (version, build) {
-        case let (version?, build?):
-            return "\(version) (\(build))"
-        case let (version?, nil):
-            return version
-        case let (nil, build?):
-            return "build \(build)"
-        default:
-            return "unknown"
-        }
-    }
 }

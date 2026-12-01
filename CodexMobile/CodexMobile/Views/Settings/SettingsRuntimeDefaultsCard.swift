@@ -23,6 +23,7 @@ struct SettingsRuntimeDefaultsCard: View {
                 options: runtimeModelPickerOptions,
                 selection: runtimeModelSelection
             )
+            .id(SettingsSearchAnchor.model)
 
             SettingsMenuPickerRow(
                 title: String(localized: "Reasoning"),
@@ -31,6 +32,7 @@ struct SettingsRuntimeDefaultsCard: View {
                 selection: runtimeReasoningSelection,
                 isDisabled: runtimeReasoningOptions.isEmpty
             )
+            .id(SettingsSearchAnchor.reasoning)
 
             if codex.selectedModelOption()?.serviceTiers.isEmpty == false {
                 SettingsMenuPickerRow(
@@ -39,6 +41,7 @@ struct SettingsRuntimeDefaultsCard: View {
                     options: runtimeServiceTierPickerOptions,
                     selection: runtimeServiceTierSelection
                 )
+                .id(SettingsSearchAnchor.speed)
             }
 
             SettingsMenuPickerRow(
@@ -47,6 +50,7 @@ struct SettingsRuntimeDefaultsCard: View {
                 options: runtimeAccessPickerOptions,
                 selection: runtimeAccessSelection
             )
+            .id(SettingsSearchAnchor.access)
 
             SettingsMenuPickerRow(
                 title: String(localized: "Git Writer"),
@@ -55,6 +59,7 @@ struct SettingsRuntimeDefaultsCard: View {
                 selection: gitWriterModelSelection,
                 isDisabled: gitWriterModelOptions.isEmpty
             )
+            .id(SettingsSearchAnchor.gitWriter)
         }
     }
 

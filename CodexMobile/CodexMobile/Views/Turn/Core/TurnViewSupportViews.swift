@@ -7,6 +7,62 @@
 import SwiftUI
 import UIKit
 
+// RemodexTextKit keeps its read-only selection until its UITextInput range is cleared.
+// Capture that responder before the tap can move focus to the composer or another control.
+struct TurnReadOnlySelectionDismissal: UIGestureRecognizerRepresentable {
+    func makeCoordinator(converter: CoordinateSpaceConverter) -> Coordinator { Coordinator() }
+
+    func makeUIGestureRecognizer(context: Context) -> UITapGestureRecognizer {
+        let recognizer = UITapGestureRecognizer()
+        recognizer.cancelsTouchesInView = false
+        recognizer.delegate = context.coordinator
+        return recognizer
+    }
+
+    func handleUIGestureRecognizerAction(_ recognizer: UITapGestureRecognizer, context: Context) {
+        guard recognizer.state == .ended else { return }
+        context.coordinator.clearSelection()
+    }
+
+    final class Coordinator: NSObject, UIGestureRecognizerDelegate {
+        private weak var selectionView: UIView?
+
+        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+            selectionView = nil
+            guard let window = touch.window, let view = selectedReadOnlyView(in: window),
+                  let input = view as? any UITextInput, let range = input.selectedTextRange else { return false }
+
+            // Keep taps on the highlighted range and its grabbers with the system edit menu.
+            let point = touch.location(in: view)
+            guard !input.selectionRects(for: range).contains(where: { $0.rect.insetBy(dx: -8, dy: -12).contains(point) }) else {
+                return false
+            }
+            selectionView = view
+            return true
+        }
+
+        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool {
+            true
+        }
+
+        private func selectedReadOnlyView(in view: UIView) -> UIView? {
+            guard !view.isHidden else { return nil }
+            if let input = view as? any UITextInput, input.selectedTextRange?.isEmpty == false,
+               view.interactions.contains(where: { ($0 as? UITextInteraction)?.textInteractionMode == .nonEditable }) {
+                return view
+            }
+            return view.subviews.reversed().lazy.compactMap { self.selectedReadOnlyView(in: $0) }.first
+        }
+
+        func clearSelection() {
+            defer { selectionView = nil }
+            guard let view = selectionView, let input = view as? any UITextInput else { return }
+            input.selectedTextRange = nil
+            if view.isFirstResponder { view.resignFirstResponder() }
+        }
+    }
+}
+
 struct NewChatOpeningOverlay: View {
     var body: some View {
         VStack(spacing: 14) {

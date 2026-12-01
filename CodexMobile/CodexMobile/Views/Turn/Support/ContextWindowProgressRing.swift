@@ -8,18 +8,12 @@ import SwiftUI
 
 struct ContextWindowProgressRing: View {
     let usage: ContextWindowUsage?
-    let rateLimitBuckets: [CodexRateLimitBucket]
-    let isLoadingRateLimits: Bool
-    let rateLimitsErrorMessage: String?
-    let shouldAutoRefreshStatus: Bool
     var showsGlassBackground: Bool = true
     var progressColorOverride: Color?
     // Callers sitting in tight rows (composer bottom bar) can shrink the tap
     // target so the ring's built-in air doesn't inflate visual gaps.
     var tapTargetSize: CGFloat = 34
-    let onRefreshStatus: (() async -> Void)?
-    @State private var isShowingPopover = false
-    @State private var isRefreshing = false
+    @Environment(\.openComposerUsage) private var openComposerUsage
 
     private let ringSize: CGFloat = 16
     private let lineWidth: CGFloat = 2.75
@@ -29,7 +23,7 @@ struct ContextWindowProgressRing: View {
 
         Button {
             HapticFeedback.shared.triggerImpactFeedback(style: .light)
-            isShowingPopover = true
+            openComposerUsage()
         } label: {
             ZStack {
                 Circle()
@@ -48,33 +42,7 @@ struct ContextWindowProgressRing: View {
         .buttonStyle(.plain)
         .accessibilityLabel("Context window")
         .accessibilityValue(usageAccessibilityValue)
-        .popover(isPresented: $isShowingPopover) {
-            popoverContent
-                .presentationCompactAdaptation(.popover)
-        }
-        .onChange(of: isShowingPopover) { _, isPresented in
-            guard isPresented, shouldAutoRefreshStatus else { return }
-            refreshStatus(triggerHaptic: false)
-        }
-    }
-
-    private var popoverContent: some View {
-        UsageStatusSummaryContent(
-            contextWindowUsage: usage ?? .zero,
-            rateLimitBuckets: rateLimitBuckets,
-            isLoadingRateLimits: isLoadingRateLimits,
-            rateLimitsErrorMessage: rateLimitsErrorMessage,
-            contextPlacement: .bottom,
-            refreshControl: onRefreshStatus.map { _ in
-                UsageStatusRefreshControl(
-                    title: "Refresh",
-                    isRefreshing: isRefreshing,
-                    action: { refreshStatus() }
-                )
-            }
-        )
-        .padding()
-        .frame(minWidth: 260)
+        .anchorPreference(key: ComposerUsageAnchor.self, value: .bounds) { $0 }
     }
 
     private var usageAccessibilityValue: String {
@@ -89,7 +57,6 @@ struct ContextWindowProgressRing: View {
         return .primary
     }
 
-    // Refreshes both thread context usage and account windows for the compact status popover.
     private struct ContextWindowProgressRingChrome: ViewModifier {
         let showsGlassBackground: Bool
 
@@ -101,19 +68,117 @@ struct ContextWindowProgressRing: View {
             }
         }
     }
+}
 
-    private func refreshStatus(triggerHaptic: Bool = true) {
-        guard !isRefreshing, let onRefreshStatus else { return }
-        if triggerHaptic {
-            HapticFeedback.shared.triggerImpactFeedback(style: .light)
-        }
-        isRefreshing = true
+extension EnvironmentValues {
+    @Entry var keepsComposerKeyboardForUsage = false
+    @Entry var openComposerUsage: () -> Void = {}
+}
 
-        Task {
-            await onRefreshStatus()
-            await MainActor.run {
-                isRefreshing = false
+struct ComposerUsageAnchor: PreferenceKey {
+    static var defaultValue: Anchor<CGRect>? { nil }
+
+    static func reduce(value: inout Anchor<CGRect>?, nextValue: () -> Anchor<CGRect>?) {
+        if let next = nextValue() { value = next }
+    }
+}
+
+// Resolve the anchor during layout in the chat's own coordinate space. The ring
+// disappears when an empty composer collapses, so the composer supplies a fallback.
+struct ComposerUsagePopoverHost: ViewModifier {
+    let threadID: String
+    @Binding var isInputFocused: Bool
+    @State private var isPresented = false
+    @State private var openedWhileEditing = false
+
+    func body(content: Content) -> some View {
+        content
+            .environment(\.keepsComposerKeyboardForUsage, isPresented && openedWhileEditing)
+            .environment(\.openComposerUsage, {
+                openedWhileEditing = isInputFocused
+                isPresented = true
+            })
+            .overlayPreferenceValue(ComposerUsageAnchor.self) { anchor in
+                if isPresented, let anchor {
+                    GeometryReader { geometry in
+                        let rect = geometry[anchor]
+                        let width = min(350, max(1, geometry.size.width - 24))
+                        let x = max(12, min(rect.midX - width / 2, geometry.size.width - width - 12))
+                        let height = max(1, min(rect.minY, geometry.size.height) - 6)
+
+                        ZStack(alignment: .topLeading) {
+                            Color.clear.contentShape(Rectangle())
+                                .onTapGesture { isPresented = false }
+                                .accessibilityHidden(true)
+                            ComposerUsageCard(threadID: threadID, arrowX: rect.midX - x)
+                                .frame(width: width)
+                                .frame(height: height, alignment: .bottom)
+                                .offset(x: x)
+                        }
+                        .accessibilityAction(.escape) { isPresented = false }
+                    }
+                }
             }
+            .onChange(of: threadID) { _, _ in isPresented = false }
+            .onDisappear { isPresented = false }
+    }
+
+}
+
+private struct ComposerUsageCard: View {
+    let threadID: String
+    let arrowX: CGFloat
+    @Environment(CodexService.self) private var codex
+    @State private var isRefreshing = false
+
+    var body: some View {
+        ViewThatFits(in: .vertical) {
+            summary.fixedSize(horizontal: false, vertical: true)
+            ScrollView { summary }.scrollBounceBehavior(.basedOnSize)
+        }
+        .padding(16)
+        .padding(.bottom, 8)
+        .adaptiveGlass(.regular, in: UsageBubble(arrowX: arrowX))
+        .accessibilityAddTraits(.isModal)
+        .task {
+            if codex.shouldAutoRefreshUsageStatus(threadId: threadID) { await refresh() }
+        }
+    }
+
+    private var summary: some View {
+        UsageStatusSummaryContent(
+            contextWindowUsage: codex.contextWindowUsageByThread[threadID] ?? .zero,
+            rateLimitBuckets: codex.rateLimitBuckets,
+            isLoadingRateLimits: codex.isLoadingRateLimits,
+            rateLimitsErrorMessage: codex.rateLimitsErrorMessage,
+            creditBalance: codex.accountUsageCredits?.displayBalance ?? String(localized: "Unavailable"),
+            contextPlacement: .bottom,
+            refreshControl: UsageStatusRefreshControl(
+                title: String(localized: "Refresh"), isRefreshing: isRefreshing,
+                action: { Task { await refresh() } }
+            )
+        )
+    }
+
+    private func refresh() async {
+        guard !isRefreshing else { return }
+        isRefreshing = true
+        defer { isRefreshing = false }
+        await codex.refreshUsageStatus(threadId: threadID)
+    }
+
+    private struct UsageBubble: Shape {
+        let arrowX: CGFloat
+
+        func path(in rect: CGRect) -> Path {
+            let body = CGRect(x: rect.minX, y: rect.minY, width: rect.width, height: max(0, rect.height - 8))
+            let tip = min(max(arrowX, 24), rect.width - 24)
+            var path = Path(roundedRect: body, cornerRadius: 20)
+            path.move(to: CGPoint(x: tip - 8, y: body.maxY))
+            path.addLine(to: CGPoint(x: tip + 8, y: body.maxY))
+            path.addLine(to: CGPoint(x: tip, y: rect.maxY))
+            path.closeSubpath()
+            return path
         }
     }
 }

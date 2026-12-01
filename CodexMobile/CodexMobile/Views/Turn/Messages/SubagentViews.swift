@@ -6,6 +6,181 @@
 
 import SwiftUI
 
+// MARK: - Parent conversation summary
+
+/// Keeps child conversations in their parent's timeline instead of the sidebar tree.
+struct SubagentThreadSummaryCard: View {
+    let parentThreadId: String
+    let onOpenSubagent: (CodexSubagentThreadPresentation) -> Void
+
+    @Environment(CodexService.self) private var codex
+    @State private var isShowingAllAgents = false
+
+    private var children: [CodexThread] {
+        codex.threads
+            .filter { $0.parentThreadId == parentThreadId && $0.syncState != .archivedLocal }
+            .sorted {
+                let left = $0.updatedAt ?? $0.createdAt ?? .distantPast
+                let right = $1.updatedAt ?? $1.createdAt ?? .distantPast
+                return left == right ? $0.id < $1.id : left > right
+            }
+    }
+
+    var body: some View {
+        let _ = codex.subagentIdentityVersion
+        let agents = children
+        if !agents.isEmpty {
+            let actionStatuses = latestActionStatuses(for: agents)
+            VStack(alignment: .leading, spacing: 10) {
+                VStack(alignment: .leading, spacing: 12) {
+                    Text(headline(for: agents, actionStatuses: actionStatuses))
+                        .font(AppFont.caption())
+                        .foregroundStyle(.secondary)
+
+                    ForEach(agents.prefix(4)) { agent in
+                        agentRow(agent, actionStatus: actionStatuses[agent.id])
+                    }
+                }
+                .padding(14)
+                .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+
+                if agents.count > 4 {
+                    HStack {
+                        Spacer()
+                        Button {
+                            isShowingAllAgents = true
+                        } label: {
+                            HStack(spacing: 6) {
+                                RemodexIcon.image(systemName: "remodex.agent", size: 12, relativeTo: .caption)
+                                Text(String(format: String(localized: "%lld agents"), agents.count))
+                            }
+                            .font(AppFont.caption())
+                            .foregroundStyle(Color(.systemBackground))
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 8)
+                            .background(Color.primary, in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+            .sheet(isPresented: $isShowingAllAgents) {
+                NavigationStack {
+                    ScrollView {
+                        LazyVStack(spacing: 0) {
+                            ForEach(agents) { agent in
+                                agentRow(agent, actionStatus: actionStatuses[agent.id])
+                                    .padding(.horizontal, 18)
+                                    .padding(.vertical, 10)
+                            }
+                        }
+                    }
+                    .navigationTitle(String(localized: "Agents"))
+                    .navigationBarTitleDisplayMode(.inline)
+                    .toolbar {
+                        ToolbarItem(placement: .topBarTrailing) {
+                            Button(String(localized: "Done")) { isShowingAllAgents = false }
+                        }
+                    }
+                }
+                .presentationDetents([.medium, .large])
+            }
+        }
+    }
+
+    private func agentRow(_ agent: CodexThread, actionStatus: String?) -> some View {
+        let status = status(for: agent, actionStatus: actionStatus)
+        return Button {
+            isShowingAllAgents = false
+            onOpenSubagent(CodexSubagentThreadPresentation(
+                threadId: agent.id,
+                agentId: agent.agentId,
+                nickname: agent.agentNickname,
+                role: agent.agentRole,
+                model: agent.model,
+                modelIsRequestedHint: false,
+                prompt: nil,
+                fallbackStatus: nil,
+                fallbackMessage: nil
+            ))
+        } label: {
+            HStack(spacing: 12) {
+                Circle()
+                    .fill(SubagentLabelParser.nicknameColor(for: agent.agentNickname ?? agent.displayTitle))
+                    .frame(width: 9, height: 9)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(agent.displayTitle)
+                        .font(AppFont.subheadline(weight: .medium))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                    Text(status.label)
+                        .font(AppFont.caption())
+                        .foregroundStyle(.secondary)
+                }
+                Spacer(minLength: 4)
+                RemodexIcon.image(systemName: "chevron.right")
+                    .font(AppFont.system(size: 11, weight: .semibold))
+                    .foregroundStyle(.tertiary)
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("\(agent.displayTitle), \(status.label)")
+    }
+
+    private func status(for agent: CodexThread, actionStatus: String?) -> (label: String, isRunning: Bool, isCompleted: Bool) {
+        if codex.runningThreadIDs.contains(agent.id) || codex.activeTurnIdByThread[agent.id] != nil {
+            return (String(localized: "Running"), true, false)
+        }
+        switch codex.latestTurnTerminalStateByThread[agent.id] {
+        case .completed: return (String(localized: "Completed"), false, true)
+        case .failed: return (String(localized: "Failed"), false, false)
+        case .stopped: return (String(localized: "Stopped"), false, false)
+        case nil: break
+        }
+        if let actionStatus {
+            let status = SubagentStatusPresentation(rawStatus: actionStatus)
+            switch status.label {
+            case "running": return (String(localized: "Running"), true, false)
+            case "completed": return (String(localized: "Completed"), false, true)
+            case "failed": return (String(localized: "Failed"), false, false)
+            case "stopped": return (String(localized: "Stopped"), false, false)
+            default: break
+            }
+        }
+        return (String(localized: "Status unavailable"), false, false)
+    }
+
+    private func headline(for agents: [CodexThread], actionStatuses: [String: String]) -> String {
+        if agents.contains(where: { status(for: $0, actionStatus: actionStatuses[$0.id]).isRunning }) {
+            return String(localized: "Agents working")
+        }
+        if agents.allSatisfy({ status(for: $0, actionStatus: actionStatuses[$0.id]).isCompleted }) {
+            return String(localized: "Completed")
+        }
+        return String(localized: "Agent sessions")
+    }
+
+    private func latestActionStatuses(for agents: [CodexThread]) -> [String: String] {
+        let childIDs = Set(agents.map(\.id))
+        var statuses: [String: String] = [:]
+        for message in codex.messagesByThread[parentThreadId] ?? [] {
+            guard let action = message.subagentAction else { continue }
+            for (threadID, state) in action.agentStates where childIDs.contains(threadID) {
+                // A completed spawn or input call only confirms delivery, not that
+                // the child conversation finished its work.
+                let normalizedState = SubagentStatusPresentation(rawStatus: state.status).label
+                if normalizedState == "completed",
+                   action.normalizedTool == "spawnagent" || action.normalizedTool == "sendinput" {
+                    continue
+                }
+                statuses[threadID] = state.status
+            }
+        }
+        return statuses
+    }
+}
+
 // MARK: - Card (timeline-level container)
 
 struct SubagentActionCard: View {

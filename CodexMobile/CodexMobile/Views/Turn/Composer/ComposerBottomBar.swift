@@ -32,12 +32,8 @@ struct ComposerBottomBar: View {
     let voiceButtonPresentation: TurnComposerVoiceButtonPresentation
     let selectedAccessMode: CodexAccessMode
     let contextWindowUsage: ContextWindowUsage?
-    let rateLimitBuckets: [CodexRateLimitBucket]
-    let isLoadingRateLimits: Bool
-    let rateLimitsErrorMessage: String?
-    let shouldAutoRefreshUsageStatus: Bool
-    let onRefreshUsageStatus: () async -> Void
     let onSelectAccessMode: (CodexAccessMode) -> Void
+    var onTapAddFile: (() -> Void)? = nil
     let onTapAddImage: () -> Void
     let onTapTakePhoto: () -> Void
     let onTapVoice: () -> Void
@@ -93,6 +89,7 @@ struct ComposerBottomBar: View {
                 remainingAttachmentSlots: remainingAttachmentSlots,
                 isInteractionLocked: isComposerInteractionLocked,
                 onSetPlanModeArmed: onSetPlanModeArmed,
+                onTapAddFile: onTapAddFile,
                 onTapAddImage: onTapAddImage,
                 onTapTakePhoto: onTapTakePhoto,
                 tapTargetSide: layout.expandedControlSize
@@ -208,14 +205,9 @@ struct ComposerBottomBar: View {
     private var inlineStatusControl: some View {
         ContextWindowProgressRing(
             usage: contextWindowUsage,
-            rateLimitBuckets: rateLimitBuckets,
-            isLoadingRateLimits: isLoadingRateLimits,
-            rateLimitsErrorMessage: rateLimitsErrorMessage,
-            shouldAutoRefreshStatus: shouldAutoRefreshUsageStatus,
             showsGlassBackground: false,
             progressColorOverride: .primary,
-            tapTargetSize: 28,
-            onRefreshStatus: onRefreshUsageStatus
+            tapTargetSize: 28
         )
     }
 

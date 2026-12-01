@@ -73,10 +73,12 @@ extension CodexService {
     func readWorkspaceTextFile(
         path: String,
         cwd: String?,
+        threadID: String,
         cachedMetadata: WorkspaceTextFileMetadata? = nil
     ) async throws -> WorkspaceTextFileReadResult {
         var params: [String: JSONValue] = [
             "path": .string(path),
+            "threadId": .string(threadID),
             "includeContent": .bool(true)
         ]
         if let cwd = cwd?.trimmingCharacters(in: .whitespacesAndNewlines), !cwd.isEmpty {
@@ -122,18 +124,51 @@ extension CodexService {
         )
     }
 
+    func originalAttachmentsForResend(of message: CodexMessage) async throws -> [CodexImageAttachment] {
+        var originals: [CodexImageAttachment] = []
+        for attachment in message.attachments {
+            if attachment.hasFullResolutionPayload {
+                originals.append(attachment)
+                continue
+            }
+            guard let path = attachment.workspaceImagePath else {
+                throw CodexServiceError.invalidInput(String(localized: "The original image is unavailable."))
+            }
+            let result = try await readWorkspaceImage(
+                path: path, cwd: thread(for: message.threadId)?.gitWorkingDirectory,
+                historyThreadId: message.threadId, historyItemId: message.itemId, prefersOriginal: true
+            )
+            guard let data = result.data, !data.isEmpty else {
+                throw CodexServiceError.invalidResponse(String(localized: "The original image is unavailable."))
+            }
+            originals.append(CodexImageAttachment(
+                id: attachment.id, thumbnailBase64JPEG: attachment.thumbnailBase64JPEG,
+                payloadDataURL: "data:\(result.mimeType);base64,\(data.base64EncodedString())",
+                sourceURL: attachment.sourceURL, fileName: result.fileName
+            ))
+        }
+        return originals
+    }
+
     // Loads image bytes only after the user asks to preview them, keeping timeline rows lightweight.
     func readWorkspaceImage(
         path: String,
         cwd: String?,
-        cachedMetadata: WorkspaceImageMetadata? = nil
+        cachedMetadata: WorkspaceImageMetadata? = nil,
+        historyThreadId: String? = nil,
+        historyItemId: String? = nil,
+        prefersOriginal: Bool = false,
+        chatFileLink: Bool = false
     ) async throws -> WorkspaceImageReadResult {
         let result = try await readWorkspaceImageObject(
             path: path,
             cwd: cwd,
             includeData: true,
-            maxPixelDimension: Self.timelineImagePreviewMaxPixelDimension,
-            cachedMetadata: cachedMetadata
+            maxPixelDimension: prefersOriginal ? nil : Self.timelineImagePreviewMaxPixelDimension,
+            cachedMetadata: cachedMetadata,
+            historyThreadId: historyThreadId,
+            historyItemId: historyItemId,
+            chatFileLink: chatFileLink
         )
         let metadata = parseWorkspaceImageMetadata(result: result, fallbackPath: path)
         if result["notModified"]?.boolValue == true {
@@ -171,7 +206,10 @@ extension CodexService {
         cwd: String?,
         includeData: Bool,
         maxPixelDimension: Int? = nil,
-        cachedMetadata: WorkspaceImageMetadata? = nil
+        cachedMetadata: WorkspaceImageMetadata? = nil,
+        historyThreadId: String? = nil,
+        historyItemId: String? = nil,
+        chatFileLink: Bool = false
     ) async throws -> RPCObject {
         var params: [String: JSONValue] = [
             "path": .string(path),
@@ -193,6 +231,13 @@ extension CodexService {
             params["cwd"] = .string(cwd)
         }
 
+        if let historyThreadId {
+            params["threadId"] = .string(historyThreadId)
+            if chatFileLink { params["chatFileLink"] = .bool(true) }
+            if let historyItemId {
+                params["itemId"] = .string(historyItemId)
+            }
+        }
         let response = try await sendRequest(
             method: "workspace/readImage",
             params: .object(params),

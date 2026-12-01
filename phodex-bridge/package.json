@@ -1,6 +1,6 @@
 {
   "name": "remodex",
-  "version": "4.0.20",
+  "version": "4.0.21",
   "releaseRepository": "mitu810/remodex",
   "description": "Local bridge between Codex and the Remodex mobile app. Run `remodex up` to start.",
   "repository": {
@@ -23,6 +23,7 @@
   ],
   "scripts": {
     "start": "node ./bin/remodex.js up",
+    "lint": "node ./scripts/check-syntax.js",
     "test": "node --test ./test/*.test.js",
     "postinstall": "node ./src/bootstrap-codex-cli.js",
     "prepack": "node ./scripts/prepare-private-defaults.js",

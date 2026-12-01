@@ -237,6 +237,15 @@ func isWorkspaceFileMutationToolCall(_ itemObject: IncomingParamsObject) -> Bool
 func extractContextWindowUsage(from object: IncomingParamsObject?) -> ContextWindowUsage? {
     guard let object else { return nil }
 
+    // The app-server reports lifetime and current context side by side.
+    // Only the latest breakdown measures the context after compaction.
+    let native = object["tokenUsage"]?.objectValue ?? object
+    if let last = native["last"]?.objectValue {
+        guard let used = jsonIntValue(last["totalTokens"]), used >= 0,
+              let limit = jsonIntValue(native["modelContextWindow"]), limit > 0 else { return nil }
+        return ContextWindowUsage(tokensUsed: min(used, limit), tokenLimit: limit)
+    }
+
     let root = JSONValue.object(object)
     let tokensUsed = firstInt(forAnyKey: [
         "tokensUsed",

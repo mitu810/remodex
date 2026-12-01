@@ -40,14 +40,14 @@ Opening a PR does not create an obligation on my side. I may close it. I may ign
 - **[Codex CLI](https://github.com/openai/codex)** installed and working
 - **[Codex desktop app](https://openai.com/index/codex/)** (optional — for viewing threads on Mac)
 - **macOS, Windows or Linux** for bridge development; macOS for the iOS build and AppleScript refresh
-- **Xcode 16+** (only for building the iOS app)
+- **Xcode 26 or newer with the iOS SDK** (for building the iOS app)
 - **iPhone** with the Remodex app (or built from source)
 
 ### Bridge setup
 
 ```sh
 # Clone the repo
-git clone https://github.com/Emanuele-web04/remodex.git
+git clone https://github.com/mitu810/remodex.git
 cd remodex
 
 # Start a local relay + bridge together
@@ -76,7 +76,7 @@ That runs `remodex up`, which:
 3. Starts the native background bridge service (launchd, a Windows user task, or systemd --user)
 4. Prints a QR code in your terminal when first-time pairing or recovery is needed
 
-Scan the QR code with the Remodex iOS app to trust that Mac.
+Scan the QR code with the Remodex iOS app to trust that computer.
 
 ### iOS app setup
 
@@ -85,13 +85,15 @@ cd CodexMobile
 open CodexMobile.xcodeproj
 ```
 
-1. Select your team in **Signing & Capabilities** (you'll need an Apple Developer account)
-2. Pick a target device (physical iPhone or simulator)
-3. Build and run (Cmd+R)
+1. Select the `CodexMobile` scheme. In **Signing & Capabilities**, select your team for the app and the widget. Use bundle identifiers your team can provision, with the widget identifier prefixed by the app identifier. Reuse the same identifiers and signing team for subsequent installs of the same local app.
+2. Select your iPhone and run the app with **Cmd+R**. For an interface-only check, select a simulator.
+3. Keep any device-signed IPA in your local delivery folder. Check the main app's `CFBundleVersion`, provisioning profile validity, and code signature before sharing it with the owner of the provisioned device.
 
 The app uses SwiftUI and the current project target is iOS 18.6.
 
-The Xcode project uses Swift Package Manager for its dependencies, including RevenueCat, Citadel, RemodexTextKit, Runestone, and TreeSitterLanguages. Let Xcode resolve these packages before building. The checked-in [Package.resolved](CodexMobile/CodexMobile.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved) records the resolved package revisions. No CocoaPods setup is required.
+For a locally signed IPA transferred to an installation tool, the ZIP should contain `Payload/<App>.app` at its root. Use `ditto -c -k --norsrc --noextattr --noqtn --keepParent Payload <name>.ipa` from the staging directory to exclude AppleDouble files such as `._CodexMobile.app`. Validate the archive and the app signature after extraction. The GitHub Actions unsigned IPA is a build artifact and needs device signing before installation.
+
+The Xcode project uses Swift Package Manager for its dependencies, including RevenueCat, Citadel, RemodexTextKit, Runestone, and TreeSitterLanguages. Let Xcode resolve these packages before building. The checked-in [Package.resolved](CodexMobile/CodexMobile.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved) records the resolved package revisions. Keep private relay overrides in the ignored `CodexMobile/BuildSupport/PrivateOverrides.xcconfig` file.
 
 ### Testing a full local session
 

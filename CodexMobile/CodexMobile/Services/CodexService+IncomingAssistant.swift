@@ -287,7 +287,8 @@ extension CodexService {
             threadId: context.threadId,
             turnId: context.identity.turnId,
             itemId: context.identity.itemId,
-            imagePath: imagePath
+            imagePath: imagePath,
+            isInspection: itemType == "imageview"
         )
         debugRuntimeLog("generated image item appended type=\(itemType) thread=\(context.threadId) turn=\(context.identity.turnId ?? "") item=\(context.identity.itemId ?? "") path=\(imagePath.pathDisplayName)")
     }

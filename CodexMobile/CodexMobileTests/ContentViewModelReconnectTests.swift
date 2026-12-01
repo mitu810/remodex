@@ -423,7 +423,7 @@ final class ContentViewModelReconnectTests: XCTestCase {
 
         XCTAssertEqual(reconnectURL, "\(relayURL)/resolved-current-session")
         XCTAssertEqual(service.normalizedCurrentTrustedMacDeviceId, currentMacDeviceID)
-        XCTAssertNil(service.normalizedRelayMacDeviceId)
+        XCTAssertEqual(service.normalizedRelayMacDeviceId, currentMacDeviceID)
     }
 
     func testPreferredReconnectURLUsesExplicitTargetMacInsteadOfCurrentMacDuringSwitch() async {
@@ -503,26 +503,30 @@ final class ContentViewModelReconnectTests: XCTestCase {
         )
     }
 
-    func testForegroundReconnectStopsAfterRetryLimitWithRetryableFailures() async {
+    func testForegroundReconnectSlowsDownAndRecoversAfterFastRetries() async {
         let service = makeService()
         let viewModel = ContentViewModel()
         var attempts = 0
+        var delays: [UInt64] = []
 
         service.relaySessionId = "saved-session"
         service.relayUrl = "wss://relay.local/relay"
         service.shouldAutoReconnectOnForeground = true
         viewModel.reconnectAttemptLimitOverride = 2
-        viewModel.reconnectSleepOverride = { _ in }
-        viewModel.connectOverride = { _, _ in
+        viewModel.reconnectSleepOverride = { delays.append($0) }
+        viewModel.connectOverride = { codex, _ in
             attempts += 1
-            throw NWError.posix(.ECONNABORTED)
+            if attempts < 3 { throw NWError.posix(.ECONNABORTED) }
+            codex.isConnected = true
         }
 
         await viewModel.attemptAutoReconnectOnForegroundIfNeeded(codex: service)
 
-        XCTAssertEqual(attempts, 2)
+        XCTAssertEqual(attempts, 3)
+        XCTAssertEqual(delays, [1_000_000_000, 30_000_000_000])
+        XCTAssertTrue(service.isConnected)
         XCTAssertFalse(service.shouldAutoReconnectOnForeground)
-        XCTAssertEqual(service.lastErrorMessage, "Could not reconnect. Tap Reconnect to try again.")
+        XCTAssertNil(service.lastErrorMessage)
         XCTAssertEqual(service.connectionRecoveryState, .idle)
     }
 
@@ -778,7 +782,7 @@ final class ContentViewModelReconnectTests: XCTestCase {
         }
 
         let scannerTakeoverStartedAt = Date()
-        await viewModel.stopAutoReconnectForManualScan(codex: service)
+        viewModel.stopAutoReconnectForManualScan(codex: service)
         let scannerTakeoverElapsed = Date().timeIntervalSince(scannerTakeoverStartedAt)
         await reconnectTask.value
 
@@ -821,7 +825,7 @@ final class ContentViewModelReconnectTests: XCTestCase {
             await Task.yield()
         }
 
-        await viewModel.stopAutoReconnectForManualScan(codex: service)
+        viewModel.stopAutoReconnectForManualScan(codex: service)
         await reconnectTask.value
 
         XCTAssertEqual(resolveAttempts, 1)
@@ -857,7 +861,7 @@ final class ContentViewModelReconnectTests: XCTestCase {
         )
     }
 
-    func testSwitchToTrustedMacDoesNotPreloadStaleTargetMessagesBeforeLiveConnect() async throws {
+    func testSwitchBindsTargetAndLoadsOnlyItsCacheBeforeRetrying() async throws {
         let service = makeService()
         let viewModel = ContentViewModel()
         let currentMacDeviceID = "mac-current-\(UUID().uuidString)"
@@ -865,6 +869,8 @@ final class ContentViewModelReconnectTests: XCTestCase {
         let relayURL = "wss://relay.local/relay"
         let targetMacPublicKey = Data(repeating: 43, count: 32).base64EncodedString()
         var messagesSeenAtConnect: [String: [CodexMessage]] = [:]
+        var requests: [String] = []
+        var resolveAttempts = 0
 
         service.trustedMacRegistry.records[currentMacDeviceID] = CodexTrustedMacRecord(
             macDeviceId: currentMacDeviceID,
@@ -888,14 +894,29 @@ final class ContentViewModelReconnectTests: XCTestCase {
         ]
         service.saveLocalState(for: targetMacDeviceID)
         service.loadLocalState(for: currentMacDeviceID)
+        service.isConnected = true
+        service.runningThreadIDs = ["thread-current"]
+        service.activeTurnIdByThread["thread-current"] = "turn-1"
+        service.requestTransportOverride = { method, _ in
+            requests.append(method)
+            return RPCMessage(id: .string(UUID().uuidString), result: .object([:]), includeJSONRPC: false)
+        }
         service.trustedSessionResolverOverride = {
-            CodexTrustedSessionResolveResponse(
+            resolveAttempts += 1
+            if resolveAttempts == 1 {
+                throw CodexTrustedSessionResolveError.network("The relay is temporarily unreachable.")
+            }
+            return CodexTrustedSessionResolveResponse(
                 ok: true,
                 macDeviceId: targetMacDeviceID,
                 macIdentityPublicKey: targetMacPublicKey,
                 displayName: "Target Mac",
                 sessionId: "target-session"
             )
+        }
+        viewModel.reconnectSleepOverride = { _ in
+            XCTAssertFalse(service.isConnected)
+            XCTAssertEqual(service.normalizedCurrentTrustedMacDeviceId, targetMacDeviceID)
         }
         viewModel.connectOverride = { codex, _ in
             messagesSeenAtConnect = codex.messagesByThread
@@ -905,11 +926,14 @@ final class ContentViewModelReconnectTests: XCTestCase {
 
         try await viewModel.switchToTrustedMac(deviceId: targetMacDeviceID, codex: service)
 
-        XCTAssertTrue(messagesSeenAtConnect.isEmpty)
+        XCTAssertNil(messagesSeenAtConnect["thread-current"])
+        XCTAssertEqual(messagesSeenAtConnect["thread-target-old"]?.first?.text, "target-old")
+        XCTAssertEqual(resolveAttempts, 2)
+        XCTAssertFalse(requests.contains("turn/interrupt"))
         XCTAssertEqual(service.normalizedCurrentTrustedMacDeviceId, targetMacDeviceID)
     }
 
-    func testSwitchToTrustedMacFailureKeepsSelectedMacWithoutPersistingTargetDrafts() async {
+    func testFailedSwitchKeepsSelectedDeviceAndPreservesPreviousDeviceCache() async throws {
         let service = makeService()
         let viewModel = ContentViewModel()
         let currentMacDeviceID = "mac-current-\(UUID().uuidString)"
@@ -929,6 +953,8 @@ final class ContentViewModelReconnectTests: XCTestCase {
             lastPairedAt: Date(),
             relayURL: relayURL
         )
+        service.isConnected = true
+        service.isInitialized = true
         service.setCurrentTrustedMacDeviceId(currentMacDeviceID)
         service.messagesByThread = [
             "thread-current": [makeMessage(threadID: "thread-current", text: "current")]
@@ -952,82 +978,185 @@ final class ContentViewModelReconnectTests: XCTestCase {
             codex.messagesByThread = [
                 "thread-target-new": [self.makeMessage(threadID: "thread-target-new", text: "target-new")]
             ]
-            await codex.disconnect()
-            throw CodexServiceError.disconnected
+            throw CodexServiceError.invalidInput("Device refused connection")
         }
 
         do {
             try await viewModel.switchToTrustedMac(deviceId: targetMacDeviceID, codex: service)
-            XCTFail("Expected switch failure to keep the selected device pending reconnect.")
+            XCTFail("Expected the target connection to fail.")
         } catch {
             // Expected.
         }
 
         XCTAssertEqual(service.normalizedCurrentTrustedMacDeviceId, targetMacDeviceID)
-        XCTAssertEqual(service.normalizedPreviousTrustedMacDeviceId, currentMacDeviceID)
-        XCTAssertEqual(viewModel.macSwitchNotice, "Connection was interrupted. Tap Reconnect to try again.")
+        XCTAssertNil(service.normalizedPreviousTrustedMacDeviceId)
+        XCTAssertFalse(viewModel.isSwitchingMac)
+        XCTAssertEqual(viewModel.macSwitchNotice, "Device refused connection")
 
         let currentMessages = service.messagePersistence.load(macDeviceId: currentMacDeviceID)
         let targetMessages = service.messagePersistence.load(macDeviceId: targetMacDeviceID)
         XCTAssertEqual(currentMessages["thread-current"]?.first?.text, "current")
         XCTAssertEqual(targetMessages["thread-target-old"]?.first?.text, "target-old")
         XCTAssertNil(targetMessages["thread-target-new"])
+
+        viewModel.connectOverride = { codex, _ in
+            codex.isConnected = true
+            codex.isInitialized = true
+        }
+        try await viewModel.switchToTrustedMac(deviceId: targetMacDeviceID, codex: service)
+        XCTAssertEqual(service.normalizedCurrentTrustedMacDeviceId, targetMacDeviceID)
+        XCTAssertFalse(viewModel.isSwitchingMac)
     }
 
-    func testSwitchToTrustedMacOfflineTargetKeepsCurrentRelaySession() async {
+    func testSwitchUsesTargetPairingWhenItsRelayLookupIsUnavailable() async throws {
         let service = makeService()
-        let viewModel = ContentViewModel()
-        let currentMacDeviceID = "mac-current-\(UUID().uuidString)"
-        let targetMacDeviceID = "mac-target-\(UUID().uuidString)"
-        let relayURL = "wss://relay.local/relay"
-        defer {
-            MyDeviceMenuVisibilityStore.removePreference(for: targetMacDeviceID)
-        }
-
-        service.trustedMacRegistry.records[currentMacDeviceID] = CodexTrustedMacRecord(
-            macDeviceId: currentMacDeviceID,
-            macIdentityPublicKey: Data(repeating: 51, count: 32).base64EncodedString(),
-            lastPairedAt: Date(),
-            relayURL: relayURL
+        let model = ContentViewModel()
+        let target = "mac"
+        service.setCurrentTrustedMacDeviceId("linux")
+        service.relayMacDeviceId = "linux"
+        service.relaySessionId = "linux-session"
+        service.relayUrl = "ws://linux.local/relay"
+        service.trustedMacRegistry.records[target] = CodexTrustedMacRecord(
+            macDeviceId: target, macIdentityPublicKey: "mac-key", lastPairedAt: Date(),
+            relayURL: "ws://mac.local/relay", lastResolvedSessionId: "mac-session"
         )
-        service.trustedMacRegistry.records[targetMacDeviceID] = CodexTrustedMacRecord(
-            macDeviceId: targetMacDeviceID,
-            macIdentityPublicKey: Data(repeating: 52, count: 32).base64EncodedString(),
-            lastPairedAt: Date(),
-            relayURL: relayURL
-        )
-        service.setCurrentTrustedMacDeviceId(currentMacDeviceID)
-        service.relaySessionId = "old-current-session"
-        service.relayUrl = relayURL
-        service.relayMacDeviceId = currentMacDeviceID
-        service.relayMacIdentityPublicKey = service.trustedMacRegistry.records[currentMacDeviceID]?.macIdentityPublicKey
-        service.isConnected = true
-        service.isInitialized = true
-        service.trustedSessionResolverOverride = {
-            throw CodexTrustedSessionResolveError.macOffline("The selected device is offline.")
+        service.trustedSessionResolverOverride = { throw CodexTrustedSessionResolveError.unsupportedRelay }
+        var attemptedURL: String?
+        model.connectOverride = { codex, url in
+            attemptedURL = url
+            XCTAssertEqual(codex.relayMacIdentityPublicKey, "mac-key")
+            codex.isConnected = true
+            codex.isInitialized = true
         }
-
-        do {
-            try await viewModel.switchToTrustedMac(deviceId: targetMacDeviceID, codex: service)
-            XCTFail("Expected switch failure to leave the current device connected.")
-        } catch {
-            // Expected.
-        }
-
-        XCTAssertEqual(service.normalizedCurrentTrustedMacDeviceId, currentMacDeviceID)
-        XCTAssertNil(service.normalizedPreviousTrustedMacDeviceId)
-        XCTAssertEqual(service.normalizedRelaySessionId, "old-current-session")
-        XCTAssertEqual(service.normalizedRelayMacDeviceId, currentMacDeviceID)
-        XCTAssertTrue(service.isConnected)
-        XCTAssertTrue(MyDeviceMenuVisibilityStore.isVisible(targetMacDeviceID))
-        XCTAssertEqual(
-            viewModel.macSwitchNotice,
-            "That device is not reachable yet. Make sure its bridge is connected, or rescan its QR code."
-        )
-        XCTAssertNil(service.lastErrorMessage)
+        try await model.switchToTrustedMac(deviceId: target, codex: service)
+        XCTAssertEqual(attemptedURL, "ws://mac.local/relay/mac-session")
+        XCTAssertTrue(service.hasReadySession(for: target))
     }
 
-    func testSwitchToScannedMacInterruptsRunningTurnsBeforeConnecting() async {
+    func testForgetDuringManualLookupConnectsRemainingMacWithoutForegroundEvent() async throws {
+        let service = makeService()
+        let model = ContentViewModel()
+        for device in ["linux", "mac"] {
+            service.trustedMacRegistry.records[device] = CodexTrustedMacRecord(
+                macDeviceId: device, macIdentityPublicKey: "\(device)-key", lastPairedAt: Date(),
+                relayURL: "ws://\(device).local/relay", lastResolvedSessionId: "\(device)-session"
+            )
+        }
+        service.setCurrentTrustedMacDeviceId("linux")
+        service.relayMacDeviceId = "linux"
+        var lookupStarted = false
+        service.trustedSessionResolverOverride = {
+            lookupStarted = true
+            try await Task.sleep(for: .seconds(60))
+            throw CancellationError()
+        }
+        let oldRetry = Task { await model.toggleConnection(codex: service) }
+        defer { oldRetry.cancel() }
+        for _ in 0..<200 where !lookupStarted { try await Task.sleep(for: .milliseconds(5)) }
+        XCTAssertTrue(lookupStarted)
+        service.trustedSessionResolverOverride = { throw CodexTrustedSessionResolveError.macOffline("stale index") }
+        var opened: [String] = []
+        model.connectOverride = { codex, url in
+            opened.append(url)
+            codex.isConnected = true
+            codex.isInitialized = true
+        }
+        try await model.forgetDeviceAndConnectFallback("linux", codex: service)
+        await oldRetry.value
+        XCTAssertNil(service.trustedMacRecord(for: "linux"))
+        XCTAssertEqual(opened, ["ws://mac.local/relay/mac-session"])
+        XCTAssertTrue(service.hasReadySession(for: "mac"))
+        XCTAssertFalse(model.isAttemptingManualReconnect)
+    }
+
+    func testOfflineSwitchAndUnpairRetryTheSelectedDeviceAfterFirstHandshakeTimesOut() async throws {
+        for unpair in [false, true] {
+            clearStoredSecureRelayState()
+            let service = makeService()
+            let model = ContentViewModel()
+            let target = "healthy"
+            let key = Data(repeating: 32, count: 32).base64EncodedString()
+            for id in ["offline", target] {
+                service.trustedMacRegistry.records[id] = CodexTrustedMacRecord(
+                    macDeviceId: id, macIdentityPublicKey: key, lastPairedAt: Date(),
+                    relayURL: "wss://example.local/relay", lastResolvedSessionId: "cached-" + id
+                )
+            }
+            service.setCurrentTrustedMacDeviceId("offline")
+            var lookups = 0
+            service.trustedSessionResolverOverride = {
+                lookups += 1
+                return CodexTrustedSessionResolveResponse(ok: true, macDeviceId: target, macIdentityPublicKey: key,
+                                                          displayName: nil, sessionId: "fresh-\(lookups)")
+            }
+            var urls: [String] = []
+            model.reconnectSleepOverride = { _ in
+                XCTAssertFalse(model.isSwitchingMac)
+                XCTAssertNil(model.switchingMacDeviceId)
+                XCTAssertEqual(service.normalizedCurrentTrustedMacDeviceId, target)
+                XCTAssertTrue(service.shouldAutoReconnectOnForeground)
+            }
+            model.connectOverride = { codex, url in
+                urls.append(url)
+                XCTAssertEqual(codex.normalizedCurrentTrustedMacDeviceId, target)
+                if urls.count == 1 { throw CodexSecureTransportError.timedOut("initialize") }
+                codex.isConnected = true
+                codex.isInitialized = true
+            }
+            if unpair {
+                try await model.forgetDeviceAndConnectFallback("offline", codex: service)
+            } else {
+                try await model.switchToTrustedMac(deviceId: target, codex: service)
+            }
+            XCTAssertTrue(service.hasReadySession(for: target))
+            XCTAssertEqual(urls, ["wss://example.local/relay/fresh-1", "wss://example.local/relay/fresh-2"])
+            XCTAssertEqual(service.trustedMacRecord(for: "offline") == nil, unpair)
+        }
+    }
+
+    func testNewSelectionConnectsBeforeCancelledLookupFinishes() async throws {
+        let service = makeService()
+        let model = ContentViewModel()
+        let key = Data(repeating: 45, count: 32).base64EncodedString()
+        for id in ["linux", "mac"] {
+            service.trustedMacRegistry.records[id] = CodexTrustedMacRecord(
+                macDeviceId: id, macIdentityPublicKey: key, lastPairedAt: Date(),
+                relayURL: "wss://\(id).local/relay", lastResolvedSessionId: "\(id)-cached"
+            )
+        }
+        service.setCurrentTrustedMacDeviceId("linux")
+        var delayedLookup: CheckedContinuation<Void, Never>?
+        service.trustedSessionResolverOverride = {
+            await withCheckedContinuation { delayedLookup = $0 }
+            return CodexTrustedSessionResolveResponse(ok: true, macDeviceId: "linux", macIdentityPublicKey: key,
+                                                      displayName: nil, sessionId: "old-linux")
+        }
+        let linux = Task { try await model.switchToTrustedMac(deviceId: "linux", codex: service) }
+        while delayedLookup == nil { await Task.yield() }
+        service.trustedSessionResolverOverride = {
+            CodexTrustedSessionResolveResponse(ok: true, macDeviceId: "mac", macIdentityPublicKey: key,
+                                              displayName: nil, sessionId: "live-mac")
+        }
+        var sockets: [String] = []
+        model.connectOverride = { codex, url in
+            sockets.append(url)
+            codex.isConnected = true
+            codex.isInitialized = true
+        }
+        try await model.switchToTrustedMac(deviceId: "mac", codex: service)
+        XCTAssertTrue(service.hasReadySession(for: "mac"))
+        delayedLookup?.resume()
+        do {
+            try await linux.value
+            XCTFail("The superseded Linux selection should be cancelled")
+        } catch is CancellationError {}
+        XCTAssertTrue(service.hasReadySession(for: "mac"))
+        XCTAssertEqual(sockets, ["wss://mac.local/relay/live-mac"])
+        XCTAssertEqual(service.normalizedRelaySessionId, "live-mac")
+        XCTAssertFalse(model.isSwitchingMac)
+    }
+
+    func testSwitchToScannedMacConnectsWithoutInterruptingRunningTurns() async {
         let service = makeService()
         let viewModel = ContentViewModel()
         var events: [String] = []
@@ -1065,10 +1194,11 @@ final class ContentViewModelReconnectTests: XCTestCase {
             // Expected.
         }
 
-        XCTAssertEqual(events.prefix(2), ["turn/interrupt", "connect"])
+        XCTAssertEqual(events.first, "connect")
+        XCTAssertFalse(events.contains("turn/interrupt"))
     }
 
-    func testCancelledSwitchClearsCurrentSelectionMarksPreviousAndRemovesRelaySession() async {
+    func testCancelAfterSelectingDeviceStopsRetriesAndRetainsBothPairings() async {
         let service = makeService()
         let viewModel = ContentViewModel()
         let currentMacDeviceID = "mac-current-\(UUID().uuidString)"
@@ -1091,12 +1221,14 @@ final class ContentViewModelReconnectTests: XCTestCase {
         service.relaySessionId = "saved-session"
         service.relayUrl = relayURL
         service.relayMacDeviceId = currentMacDeviceID
-        viewModel.connectOverride = { _, _ in
-            while !Task.isCancelled {
-                await Task.yield()
-            }
+        service.isConnected = true
+        service.isInitialized = true
+        service.secureConnectionState = .encrypted
+        service.trustedSessionResolverOverride = {
+            try await Task.sleep(for: .seconds(60))
             throw CancellationError()
         }
+        viewModel.connectOverride = { _, _ in XCTFail("A cancelled probe must not connect.") }
 
         let switchTask = Task {
             try await viewModel.switchToTrustedMac(deviceId: targetMacDeviceID, codex: service)
@@ -1107,7 +1239,7 @@ final class ContentViewModelReconnectTests: XCTestCase {
         }
 
         switchTask.cancel()
-        await viewModel.requestMacSwitchCancellation(codex: service)
+        viewModel.requestMacSwitchCancellation(codex: service)
 
         do {
             try await switchTask.value
@@ -1118,11 +1250,14 @@ final class ContentViewModelReconnectTests: XCTestCase {
             XCTFail("Expected CancellationError, got \(error)")
         }
 
-        XCTAssertNil(service.normalizedCurrentTrustedMacDeviceId)
-        XCTAssertEqual(service.normalizedPreviousTrustedMacDeviceId, currentMacDeviceID)
+        XCTAssertEqual(service.normalizedCurrentTrustedMacDeviceId, targetMacDeviceID)
+        XCTAssertNil(service.normalizedPreviousTrustedMacDeviceId)
+        XCTAssertNotNil(service.trustedMacRecord(for: currentMacDeviceID))
+        XCTAssertNotNil(service.trustedMacRecord(for: targetMacDeviceID))
         XCTAssertNil(service.normalizedRelaySessionId)
-        XCTAssertNil(service.normalizedRelayMacDeviceId)
-        XCTAssertEqual(viewModel.macSwitchNotice, "Switch cancelled. Choose a device to reconnect.")
+        XCTAssertFalse(service.isConnected)
+        XCTAssertFalse(service.shouldAutoReconnectOnForeground)
+        XCTAssertNil(viewModel.macSwitchNotice)
         XCTAssertFalse(viewModel.isSwitchingMac)
     }
 

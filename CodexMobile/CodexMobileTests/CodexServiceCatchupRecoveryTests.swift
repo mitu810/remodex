@@ -1020,6 +1020,31 @@ final class CodexServiceCatchupRecoveryTests: XCTestCase {
         XCTAssertLessThanOrEqual(canonicalHistoryReadCount, 1)
     }
 
+    func testOldPostConnectCatalogTimeoutCannotDisconnectOrSelectAThreadOnTheReplacement() async {
+        let service = makeService()
+        service.isConnected = true
+        service.isInitialized = true
+        var methods: [String] = []
+        service.requestTransportOverride = { method, _ in
+            methods.append(method)
+            if methods.count == 1 {
+                // The old fetch finishes after teardown and the new device's bootstrap.
+                service.disconnectImmediately()
+                service.isConnected = true
+                service.isInitialized = true
+                service.activeThreadId = "mac-thread"
+            }
+            throw URLError(.timedOut)
+        }
+
+        await service.performPostConnectSyncPass(preferredThreadId: "linux-thread")
+
+        XCTAssertTrue(service.isSessionReady)
+        XCTAssertEqual(service.activeThreadId, "mac-thread")
+        XCTAssertEqual(methods, ["thread/list"])
+        XCTAssertNil(service.lastErrorMessage)
+    }
+
     func testPostConnectReconcilesAnAlreadyHydratedClosedActiveThread() async {
         let service = makeService()
         let threadID = "thread-post-connect-closed"

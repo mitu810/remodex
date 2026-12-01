@@ -1,11 +1,12 @@
 {
   "name": "remodex-relay",
-  "version": "4.0.19",
+  "version": "4.0.21",
   "private": true,
   "license": "Apache-2.0",
   "type": "commonjs",
   "scripts": {
     "start": "node ./server.js",
+    "lint": "node -e \"const fs=require('fs'),cp=require('child_process');const files=fs.readdirSync('.').filter(f=>/\\.(c|m)?js$/.test(f));for(const f of files)cp.execFileSync(process.execPath,['--check',f],{stdio:'inherit'});console.log('Syntax check passed for '+files.length+' files.');\"",
     "test": "node --test ./*.test.js"
   },
   "dependencies": {

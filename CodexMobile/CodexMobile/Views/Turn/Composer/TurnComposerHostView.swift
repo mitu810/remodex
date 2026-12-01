@@ -5,13 +5,18 @@
 // Depends on: SwiftUI, TurnComposerView, TurnViewModel, CodexService
 
 import SwiftUI
+import UniformTypeIdentifiers
 
 struct TurnComposerHostView: View {
+    @State private var showsFilePicker = false
+    @State private var uploadTask: Task<Void, Never>?
+    @State private var fileProgress = 0.0
     @Bindable var viewModel: TurnViewModel
 
     let codex: CodexService
     let thread: CodexThread
     let usesThreadRuntimeSettings: Bool
+    var suggestionButton: TurnComposerSuggestionButton? = nil
     let activeTurnID: String?
     let isThreadRunning: Bool
     let isEmptyThread: Bool
@@ -196,6 +201,7 @@ struct TurnComposerHostView: View {
         TurnComposerView(
             input: $viewModel.input,
             isInputFocused: isInputFocused,
+            suggestionButton: suggestionButton,
             accessoryState: accessoryState,
             autocompleteState: autocompleteState,
             remainingAttachmentSlots: viewModel.remainingAttachmentSlots,
@@ -234,17 +240,11 @@ struct TurnComposerHostView: View {
             voiceButtonPresentation: voiceButtonPresentation,
             selectedAccessMode: codex.selectedAccessMode,
             contextWindowUsage: codex.contextWindowUsageByThread[thread.id],
-            rateLimitBuckets: codex.rateLimitBuckets,
-            isLoadingRateLimits: codex.isLoadingRateLimits,
-            rateLimitsErrorMessage: codex.rateLimitsErrorMessage,
-            shouldAutoRefreshUsageStatus: codex.shouldAutoRefreshUsageStatus(threadId: thread.id),
             gitState: gitState,
             gitActions: gitActions,
-            onRefreshUsageStatus: {
-                await codex.refreshUsageStatus(threadId: thread.id)
-            },
             onRefreshModelsIfNeeded: { codex.refreshModelsIfNeeded() },
             onSelectAccessMode: codex.setSelectedAccessMode,
+            onTapAddFile: isCodexRuntime && codex.isConnected && uploadTask == nil ? { showsFilePicker = true } : nil,
             onTapAddImage: { viewModel.openPhotoLibraryPicker(codex: codex) },
             onTapTakePhoto: { viewModel.openCamera(codex: codex) },
             onTapVoice: onTapVoice,
@@ -387,11 +387,64 @@ struct TurnComposerHostView: View {
             showsSecondaryBar: showsSecondaryBar,
             allowsCollapsedComposer: allowsCollapsedComposer
         )
+        .safeAreaInset(edge: .top) {
+            if let name = viewModel.uploadingFileName {
+                ProgressView(value: fileProgress) { Text(name).font(.caption).lineLimit(1) }
+                    .padding(.horizontal)
+                    .accessibilityLabel(Text("Uploading file"))
+            }
+        }
+        .fileImporter(isPresented: $showsFilePicker, allowedContentTypes: [.item], allowsMultipleSelection: true) { result in
+            switch result {
+            case .success(let urls): uploadFiles(urls)
+            case .failure(let error):
+                if (error as NSError).code != NSUserCancelledError { codex.lastErrorMessage = error.localizedDescription }
+            }
+        }
+        .onChange(of: thread.id) { cancelUpload() }
+        .onChange(of: codex.secureSession?.macDeviceId) { cancelUpload() }
+        .onDisappear { cancelUpload() }
         // OpenCode threads only persist the model id; the catalog supplies its readable name.
         .task(id: !isCodexRuntime && codex.isConnected) {
             guard !isCodexRuntime, codex.isConnected,
                   codex.openCodeModels.isEmpty, !codex.isLoadingOpenCodeModels else { return }
             _ = try? await codex.listOpenCodeModels()
+        }
+    }
+
+    private func cancelUpload() {
+        uploadTask?.cancel()
+        uploadTask = nil
+        viewModel.uploadingFileName = nil
+        showsFilePicker = false
+    }
+
+    private func uploadFiles(_ urls: [URL]) {
+        guard !urls.isEmpty, uploadTask == nil, let deviceID = codex.secureSession?.macDeviceId else { return }
+        viewModel.uploadingFileName = urls[0].lastPathComponent
+        fileProgress = 0
+        uploadTask = Task { @MainActor in
+            defer {
+                if !Task.isCancelled {
+                    viewModel.uploadingFileName = nil
+                    uploadTask = nil
+                }
+            }
+            do {
+                for url in urls {
+                    try Task.checkCancellation()
+                    viewModel.uploadingFileName = url.lastPathComponent
+                    fileProgress = 0
+                    let file = try await codex.uploadComposerFile(url, deviceID: deviceID) { value in
+                        if !Task.isCancelled { fileProgress = value }
+                    }
+                    try Task.checkCancellation()
+                    guard codex.secureSession?.macDeviceId == deviceID else { throw CodexServiceError.disconnected }
+                    viewModel.composerMentionedFiles.append(file)
+                }
+            } catch {
+                if !Task.isCancelled { codex.lastErrorMessage = error.localizedDescription }
+            }
         }
     }
 }

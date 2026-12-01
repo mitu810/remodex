@@ -44,11 +44,22 @@ extension CodexService {
         return needsContextUsage || needsRateLimits
     }
 
+    func refreshUsageAfterCompaction(threadId: String) {
+        guard isConnected, compactionUsageReads.insert(threadId).inserted else { return }
+        Task { @MainActor in
+            defer { compactionUsageReads.remove(threadId) }
+            await refreshContextWindowUsage(threadId: threadId)
+        }
+    }
+
     // Fetches the latest thread-scoped context usage from the local bridge fallback.
     func refreshContextWindowUsage(threadId: String) async {
         let trimmedThreadID = threadId.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedThreadID.isEmpty else { return }
 
+        let previousUsage = contextWindowUsageByThread[trimmedThreadID]
+        let deviceID = secureSession?.macDeviceId
+        let epoch = lastAppliedBridgeReplayEpoch
         var params: RPCObject = ["threadId": .string(trimmedThreadID)]
         if let turnId = activeTurnIdByThread[trimmedThreadID]?.trimmingCharacters(in: .whitespacesAndNewlines),
            !turnId.isEmpty {
@@ -57,6 +68,8 @@ extension CodexService {
 
         do {
             let response = try await sendRequest(method: "thread/contextWindow/read", params: .object(params))
+            guard !Task.isCancelled, deviceID == secureSession?.macDeviceId, epoch == lastAppliedBridgeReplayEpoch,
+                  previousUsage == contextWindowUsageByThread[trimmedThreadID] else { return }
             guard let resultObject = response.result?.objectValue else {
                 throw CodexServiceError.invalidResponse("thread/contextWindow/read response missing payload")
             }
@@ -69,6 +82,7 @@ extension CodexService {
 
             contextWindowUsageByThread[trimmedThreadID] = usage
         } catch {
+            guard !Task.isCancelled, deviceID == secureSession?.macDeviceId, epoch == lastAppliedBridgeReplayEpoch else { return }
             setDefaultContextWindowUsageIfNeeded(threadId: trimmedThreadID)
             debugSyncLog("thread/contextWindow/read failed (non-fatal): \(error.localizedDescription)")
         }

@@ -4,6 +4,7 @@
 // Exports: CodexTrustedMacSelectionTests
 // Depends on: XCTest, CodexMobile
 
+import CryptoKit
 import Foundation
 import XCTest
 @testable import CodexMobile
@@ -97,6 +98,91 @@ final class CodexTrustedMacSelectionTests: XCTestCase {
 
         XCTAssertNil(service.normalizedCurrentTrustedMacDeviceId)
         XCTAssertNil(SecureStore.readString(for: CodexSecureKeys.currentTrustedMacDeviceId))
+    }
+
+    func testForgettingOfflineSelectionRestoresRemainingPairingAndReconnectsOnRelaunch() {
+        let service = makeService()
+        let offline = "mac-offline-\(UUID().uuidString)"
+        let remaining = "mac-remaining-\(UUID().uuidString)"
+        for deviceId in [offline, remaining] {
+            service.trustedMacRegistry.records[deviceId] = CodexTrustedMacRecord(
+                macDeviceId: deviceId,
+                macIdentityPublicKey: Data(repeating: 6, count: 32).base64EncodedString(),
+                lastPairedAt: Date(),
+                relayURL: "wss://relay.local/relay"
+            )
+        }
+        service.setCurrentTrustedMacDeviceId(offline)
+        service.lastTrustedMacDeviceId = offline
+        service.relayMacDeviceId = offline
+        service.relaySessionId = "offline-session"
+        service.secureConnectionState = .rePairRequired
+
+        service.forgetReconnectCandidate()
+
+        XCTAssertNil(service.trustedMacRegistry.records[offline])
+        XCTAssertNil(service.relaySessionId)
+        XCTAssertEqual(service.normalizedCurrentTrustedMacDeviceId, remaining)
+        XCTAssertEqual(service.secureConnectionState, .liveSessionUnresolved)
+        XCTAssertTrue(service.shouldAutoReconnectOnForeground)
+
+        // Also exercise stores left by releases that removed the current selection.
+        SecureStore.deleteValue(for: CodexSecureKeys.currentTrustedMacDeviceId)
+        let reloaded = makeService()
+        XCTAssertEqual(reloaded.normalizedCurrentTrustedMacDeviceId, remaining)
+        XCTAssertTrue(reloaded.hasReconnectCandidate)
+    }
+
+    func testForgettingInactivePairingPreservesCurrentSecureSession() {
+        let service = makeService()
+        let current = "mac-current-\(UUID().uuidString)"
+        let inactive = "mac-inactive-\(UUID().uuidString)"
+        let publicKey = Data(repeating: 6, count: 32).base64EncodedString()
+        for deviceId in [current, inactive] {
+            service.trustedMacRegistry.records[deviceId] = CodexTrustedMacRecord(
+                macDeviceId: deviceId, macIdentityPublicKey: publicKey, lastPairedAt: Date()
+            )
+        }
+        service.setCurrentTrustedMacDeviceId(current)
+        service.relayMacDeviceId = current
+        service.secureSession = CodexSecureSession(
+            sessionId: "current-session", keyEpoch: 1, macDeviceId: current, macIdentityPublicKey: publicKey,
+            phoneToMacKey: SymmetricKey(size: .bits256), macToPhoneKey: SymmetricKey(size: .bits256),
+            lastInboundBridgeOutboundSeq: 0, lastInboundCounter: 0, nextOutboundCounter: 0
+        )
+        service.isConnected = true
+
+        service.forgetTrustedMac(deviceId: inactive)
+
+        XCTAssertNil(service.trustedMacRegistry.records[inactive])
+        XCTAssertEqual(service.secureSession?.macDeviceId, current)
+        XCTAssertEqual(service.normalizedCurrentTrustedMacDeviceId, current)
+    }
+
+    func testForgettingConnectedDeviceInstallsRemainingRouteBeforeNextConnect() {
+        let service = makeService()
+        for id in ["linux", "mac"] {
+            service.trustedMacRegistry.records[id] = CodexTrustedMacRecord(
+                macDeviceId: id, macIdentityPublicKey: "\(id)-key", lastPairedAt: Date(),
+                relayURL: "ws://\(id).local/relay", lastResolvedSessionId: "\(id)-session"
+            )
+        }
+        service.setCurrentTrustedMacDeviceId("linux")
+        service.relayMacDeviceId = "linux"
+        service.relaySessionId = "linux-session"
+        service.isConnected = true
+        service.isInitialized = true
+
+        service.forgetTrustedMac(deviceId: "linux")
+
+        XCTAssertFalse(service.isSessionReady)
+        XCTAssertEqual(service.normalizedCurrentTrustedMacDeviceId, "mac")
+        XCTAssertEqual(service.normalizedRelayMacDeviceId, "mac")
+        XCTAssertEqual(service.relaySessionId, "mac-session")
+        XCTAssertTrue(service.shouldAutoReconnectOnForeground)
+        let reloaded = makeService()
+        XCTAssertEqual(reloaded.normalizedRelayURL, service.normalizedRelayURL)
+        XCTAssertEqual(reloaded.normalizedRelaySessionId, service.normalizedRelaySessionId)
     }
 
     func testTrustedPairPresentationUsesVisibleCurrentMacInsteadOfStaleRelayMac() {

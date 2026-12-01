@@ -12,6 +12,7 @@ struct TurnComposerSendAvailability {
     let isSending: Bool
     let isConnected: Bool
     let trimmedInput: String
+    var hasUploadedFiles = false
     let hasReadyImages: Bool
     let hasBlockingAttachmentState: Bool
     let hasSkillSelection: Bool
@@ -27,6 +28,7 @@ struct TurnComposerSendAvailability {
             || hasPendingReviewSelection
             || (
                 trimmedInput.isEmpty
+                    && !hasUploadedFiles
                     && !hasReadyImages
                     && !hasSkillSelection
                     && !hasPluginSelection
@@ -213,6 +215,7 @@ final class TurnViewModel {
     var isCameraPresented = false
     var photoPickerItems: [PhotosPickerItem] = []
     var composerAttachments: [TurnComposerImageAttachment] = []
+    var uploadingFileName: String?
     var composerMentionedFiles: [TurnComposerMentionedFile] = []
     var composerMentionedSkills: [TurnComposerMentionedSkill] = []
     var composerMentionedPlugins: [TurnComposerMentionedPlugin] = []
@@ -244,7 +247,7 @@ final class TurnViewModel {
     var gitActionLoadingTitle: String? {
         gitActionProgress?.activeTitle
     }
-    @ObservationIgnored private var gitActionSuccessDismissTask: Task<Void, Never>?
+    @ObservationIgnored var gitActionSuccessDismissTask: Task<Void, Never>?
     var isShowingNothingToCommitAlert = false
     var gitSyncAlert: TurnGitSyncAlert? = nil
     var isLoadingGitBranchTargets = false
@@ -372,14 +375,14 @@ final class TurnViewModel {
     @ObservationIgnored var pluginAutocompleteDebounceTask: Task<Void, Never>?
     @ObservationIgnored private var localDraftPersistenceDebounceTask: Task<Void, Never>?
     @ObservationIgnored var gitStatusRefreshTask: Task<Void, Never>?
-    @ObservationIgnored private var attachmentLoadTasks: [String: Task<Void, Never>] = [:]
-    @ObservationIgnored private var detachedAttachmentLoadIDs: Set<String> = []
+    @ObservationIgnored var attachmentLoadTasks: [String: Task<Void, Never>] = [:]
+    @ObservationIgnored var detachedAttachmentLoadIDs: Set<String> = []
     @ObservationIgnored var pendingGitBranchOperation: GitBranchUserOperation?
     @ObservationIgnored var pendingGitWorktreeOpenHandler: ((GitCreateWorktreeResult) -> Void)?
     @ObservationIgnored var pendingManagedGitWorktreeOpenHandler: ((GitCreateManagedWorktreeResult) -> Void)?
-    @ObservationIgnored private var cachedSkillSearchIndexByRoot: [String: [TurnSkillSearchIndexEntry]] = [:]
+    @ObservationIgnored var cachedSkillSearchIndexByRoot: [String: [TurnSkillSearchIndexEntry]] = [:]
     @ObservationIgnored private var forceRefreshedSkillMissKeys: Set<String> = []
-    @ObservationIgnored private var cachedPluginSearchIndexByRoot: [String: [TurnPluginSearchIndexEntry]] = [:]
+    @ObservationIgnored var cachedPluginSearchIndexByRoot: [String: [TurnPluginSearchIndexEntry]] = [:]
     @ObservationIgnored var unsupportedSkillsAutocompleteRoots: Set<String> = []
     @ObservationIgnored var unsupportedPluginsAutocompleteRoots: Set<String> = []
     @ObservationIgnored private var dismissedStructuredPlanPromptRequestKeys: Set<String> = []
@@ -389,9 +392,9 @@ final class TurnViewModel {
     let maxFileAutocompleteItems = 6
     let maxSkillAutocompleteItems = 6
     let maxPluginAutocompleteItems = 6
-    private let fileAutocompleteDebounceNanoseconds: UInt64 = 180_000_000
-    private let skillAutocompleteDebounceNanoseconds: UInt64 = 180_000_000
-    private let pluginAutocompleteDebounceNanoseconds: UInt64 = 180_000_000
+    let fileAutocompleteDebounceNanoseconds: UInt64 = 180_000_000
+    let skillAutocompleteDebounceNanoseconds: UInt64 = 180_000_000
+    let pluginAutocompleteDebounceNanoseconds: UInt64 = 180_000_000
     private let localDraftPersistenceDebounceNanoseconds: UInt64 = 650_000_000
     let gitStatusRefreshDebounceNanoseconds: UInt64 = 350_000_000
 
@@ -427,7 +430,7 @@ final class TurnViewModel {
 
     // Any loading/failed attachment must block send to avoid partial payloads.
     var hasBlockingAttachmentState: Bool {
-        composerAttachments.contains(where: { $0.state == .loading || $0.state == .failed })
+        uploadingFileName != nil || composerAttachments.contains(where: { $0.state == .loading || $0.state == .failed })
     }
 
     var readyComposerAttachments: [CodexImageAttachment] {
@@ -546,9 +549,10 @@ final class TurnViewModel {
     func isSendDisabled(isConnected: Bool, activeTurnID: String?) -> Bool {
         _ = activeTurnID
         return TurnComposerSendAvailability(
-            isSending: isSending,
+            isSending: isSending || steeringDraftID != nil,
             isConnected: isConnected,
             trimmedInput: trimmedComposerInput,
+            hasUploadedFiles: composerMentionedFiles.contains { $0.uploadedDeviceID != nil },
             hasReadyImages: hasReadyImages,
             hasBlockingAttachmentState: hasBlockingAttachmentState,
             hasSkillSelection: !composerMentionedSkills.isEmpty,
@@ -788,844 +792,63 @@ final class TurnViewModel {
         }
     }
 
-    func setPlanModeArmed(_ isArmed: Bool) {
-        isPlanModeArmed = isArmed
-    }
 
-    func clearFileAutocomplete() {
-        resetFileAutocompleteState()
-    }
-
-    func clearSkillAutocomplete() {
-        resetSkillAutocompleteState()
-    }
-
-    func clearPluginAutocomplete() {
-        resetPluginAutocompleteState()
-    }
-
-    func clearComposerAutocomplete() {
-        resetFileAutocompleteState()
-        resetSkillAutocompleteState()
-        resetPluginAutocompleteState()
-        resetSlashCommandState(clearPendingSelection: true)
-    }
-
-    // Dismisses only the transient slash-command picker without touching confirmed composer chips.
-    func closeSlashCommandPanel() {
-        resetSlashCommandState(clearPendingSelection: true)
-    }
-
-    // Clears the transient slash token before routing the user into another composer flow.
-    func prepareForThreadRerouteFromSlashCommand() {
-        removeTrailingSlashCommandTokenFromInputIfNeeded()
-        resetSlashCommandState(clearPendingSelection: true)
-    }
-
-    // Applies one-shot composer state that a fresh thread should show on first open.
-    func applyPendingComposerAction(_ action: CodexPendingThreadComposerAction) {
-        switch action {
-        case .codeReview(let target):
-            armCodeReviewSelection(
-                command: .codeReview,
-                target: Self.turnComposerReviewTarget(for: target)
-            )
-        }
-    }
-
-    func removeComposerAttachment(id: String) {
-        attachmentLoadTasks[id]?.cancel()
-        attachmentLoadTasks[id] = nil
-        detachedAttachmentLoadIDs.remove(id)
-        composerAttachments.removeAll(where: { $0.id == id })
-    }
-
-    // Debounces server-side fuzzy search when input ends with a valid `@query` token.
-    func onInputChangedForFileAutocomplete(
-        _ text: String,
+    // A history edit is a separate send. Its success or failure belongs to the
+    // inline editor, so the bottom composer's text, attachments and draft survive.
+    func sendEditedMessage(
+        _ message: CodexMessage,
+        text: String,
         codex: CodexService,
-        thread: CodexThread,
-        activeTurnID: String?
-    ) {
-        guard !isComposerInteractionLocked(activeTurnID: activeTurnID),
-              codex.isConnected,
-              let root = normalizedAutocompleteRoot(for: thread),
-              let token = Self.trailingFileAutocompleteToken(in: text) else {
-            resetFileAutocompleteState()
-            return
+        subscriptions: SubscriptionService
+    ) async throws {
+        let threadID = message.threadId
+        guard codex.isConnected else { throw CodexServiceError.disconnected }
+        guard !isSending, steeringDraftID == nil, !isThreadBusy(codex: codex, threadID: threadID) else {
+            throw CodexServiceError.invalidInput(String(localized: "Wait for the current response to finish first"))
         }
-
-        // Keeps a confirmed `@file` mention closed once the user resumes normal prose after it.
-        guard !Self.hasClosedConfirmedFileMentionPrefix(
-            in: text,
-            confirmedMentions: composerMentionedFiles
-        ) else {
-            resetFileAutocompleteState()
-            return
+        guard subscriptions.hasAppAccess else {
+            throw CodexServiceError.invalidInput(String(localized: "Your 5 free messages are over. Unlock Remodex Pro to keep chatting."))
         }
-
-        // Keep one autocomplete namespace visible at a time.
-        resetSkillAutocompleteState()
-        resetSlashCommandState(clearPendingSelection: true)
-
-        let query = token.query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard query.count >= 1 else {
-            fileAutocompleteDebounceTask?.cancel()
-            fileAutocompleteDebounceTask = nil
-            fileAutocompleteItems = []
-            fileAutocompleteQuery = query
-            isFileAutocompleteLoading = false
-            isFileAutocompleteVisible = false
-            return
+        let editedText = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !editedText.isEmpty else { throw CodexServiceError.invalidInput(String(localized: "Enter a message")) }
+        isSending = true
+        defer { isSending = false }
+        let generation = codex.streamRecoveryConnectionGeneration
+        let attachments = try await codex.originalAttachmentsForResend(of: message)
+        let cwds = codex.thread(for: threadID)?.gitWorkingDirectory.map { [$0] }
+        let skillNames = Set(message.skillMentions.filter { Self.containsBoundedSkillToken(named: $0, in: editedText) })
+        let pluginNames = Set(message.pluginMentions.filter {
+            CodexService.removeBoundedMentionToken("@\($0)", from: editedText) != editedText
+        })
+        let skills = skillNames.isEmpty ? [] : try await codex.listSkills(cwds: cwds)
+        let plugins = pluginNames.isEmpty ? [] : try await codex.listPlugins(cwds: cwds)
+        guard codex.isConnected, generation == codex.streamRecoveryConnectionGeneration else { throw CodexServiceError.disconnected }
+        guard !isThreadBusy(codex: codex, threadID: threadID) else {
+            throw CodexServiceError.invalidInput(String(localized: "Wait for the current response to finish first"))
         }
-
-        fileAutocompleteQuery = query
-        isFileAutocompleteVisible = true
-        isFileAutocompleteLoading = true
-        fileAutocompleteDebounceTask?.cancel()
-
-        let searchRoots = [root]
-        let expectedQuery = query
-        let cancellationToken = fileAutocompleteCancellationToken(for: thread.id)
-
-        fileAutocompleteDebounceTask = Task { @MainActor [weak self] in
-            guard let self else { return }
-
-            do {
-                try await Task.sleep(nanoseconds: fileAutocompleteDebounceNanoseconds)
-            } catch {
-                return
-            }
-
-            guard !Task.isCancelled else { return }
-
-            do {
-                let matches = try await codex.fuzzyFileSearch(
-                    query: expectedQuery,
-                    roots: searchRoots,
-                    cancellationToken: cancellationToken
-                )
-                guard !Task.isCancelled else { return }
-
-                // Drops stale responses if the user already typed another query.
-                guard self.fileAutocompleteQuery == expectedQuery else { return }
-
-                self.fileAutocompleteItems = Array(matches.prefix(self.maxFileAutocompleteItems))
-                self.isFileAutocompleteLoading = false
-                self.isFileAutocompleteVisible = true
-            } catch {
-                guard self.fileAutocompleteQuery == expectedQuery else { return }
-                self.fileAutocompleteItems = []
-                self.isFileAutocompleteLoading = false
-                self.isFileAutocompleteVisible = false
-            }
-        }
-    }
-
-    // Debounces skill suggestions when input ends with a valid `$query` token.
-    func onInputChangedForSkillAutocomplete(
-        _ text: String,
-        codex: CodexService,
-        thread: CodexThread,
-        activeTurnID: String?
-    ) {
-        composerMentionedSkills.removeAll { mention in
-            !Self.containsBoundedSkillToken(named: mention.name, in: text)
-        }
-
-        guard !isComposerInteractionLocked(activeTurnID: activeTurnID),
-              codex.isConnected,
-              let token = Self.trailingSkillAutocompleteToken(in: text) else {
-            resetSkillAutocompleteState()
-            return
-        }
-
-        // Keep one autocomplete namespace visible at a time.
-        resetFileAutocompleteState()
-        resetPluginAutocompleteState()
-        resetSlashCommandState(clearPendingSelection: true)
-
-        let query = token.query.trimmingCharacters(in: .whitespacesAndNewlines)
-        let normalizedRoot = normalizedAutocompleteRoot(for: thread)
-        let cacheKey = autocompleteCacheKey(forRoot: normalizedRoot)
-        skillAutocompleteQuery = query
-        skillAutocompleteTrigger = String(token.trigger)
-        let hasCachedSkillIndex = cachedSkillSearchIndexByRoot[cacheKey] != nil
-        let rootIsUnsupported = unsupportedSkillsAutocompleteRoots.contains(cacheKey)
-        isSkillAutocompleteLoading = !hasCachedSkillIndex && !rootIsUnsupported
-        if let cachedIndex = cachedSkillSearchIndexByRoot[cacheKey] {
-            skillAutocompleteItems = filteredSkillAutocompleteItems(for: query, indexedSkills: cachedIndex)
-            let shouldRefreshCachedMiss = shouldRefreshSkillAutocompleteMiss(
-                query: query,
-                cachedItems: skillAutocompleteItems,
-                cacheKey: cacheKey
+        try await codex.prepareHistoryForEditedMessage(message)
+        subscriptions.consumeFreeSendAttemptIfNeeded()
+        isAwaitingAssistantResponse = true
+        do {
+            try await codex.startTurn(
+                userInput: CodexUserFileEnvelope.wrapping(editedText, files: CodexUserFileEnvelope(message.text).files),
+                threadId: threadID,
+                attachments: attachments,
+                skillMentions: skills.filter { skillNames.contains($0.name) && $0.enabled }.map {
+                    CodexTurnSkillMention(id: $0.name, name: $0.name, path: $0.path)
+                },
+                mentionMentions: pluginNames.sorted().compactMap { name in
+                    // History has the plugin name but may omit its marketplace.
+                    let matches = plugins.filter { $0.name == name }
+                    guard matches.count == 1, let plugin = matches.first else { return nil }
+                    return CodexTurnMention(name: name, path: plugin.mentionPath)
+                },
+                fileMentions: message.fileMentions.filter { editedText.contains($0) }
             )
-            isSkillAutocompleteLoading = shouldRefreshCachedMiss
-            isSkillAutocompleteVisible = !skillAutocompleteItems.isEmpty || shouldRefreshCachedMiss
-        } else {
-            skillAutocompleteItems = []
-            isSkillAutocompleteVisible = isSkillAutocompleteLoading
+        } catch {
+            isAwaitingAssistantResponse = false
+            throw error
         }
-        skillAutocompleteDebounceTask?.cancel()
-
-        let expectedQuery = query
-
-        skillAutocompleteDebounceTask = Task { @MainActor [weak self] in
-            guard let self else { return }
-
-            do {
-                try await Task.sleep(nanoseconds: skillAutocompleteDebounceNanoseconds)
-            } catch {
-                return
-            }
-
-            guard !Task.isCancelled else { return }
-
-            do {
-                if unsupportedSkillsAutocompleteRoots.contains(cacheKey),
-                   cachedSkillSearchIndexByRoot[cacheKey] == nil {
-                    guard self.skillAutocompleteQuery == expectedQuery else { return }
-                    self.skillAutocompleteItems = []
-                    self.isSkillAutocompleteLoading = false
-                    self.isSkillAutocompleteVisible = false
-                    return
-                }
-
-                let indexedSkills: [TurnSkillSearchIndexEntry]
-                if let cachedIndex = self.cachedSkillSearchIndexByRoot[cacheKey] {
-                    let cachedItems = self.filteredSkillAutocompleteItems(
-                        for: expectedQuery,
-                        indexedSkills: cachedIndex
-                    )
-                    if self.shouldRefreshSkillAutocompleteMiss(
-                        query: expectedQuery,
-                        cachedItems: cachedItems,
-                        cacheKey: cacheKey
-                    ) {
-                        let listedSkills = try await codex.listSkills(
-                            cwds: normalizedRoot.map { [$0] },
-                            forceReload: true
-                        )
-                        guard !Task.isCancelled else { return }
-                        indexedSkills = listedSkills
-                            .filter { $0.enabled }
-                            .map(TurnSkillSearchIndexEntry.init(skill:))
-                        self.cachedSkillSearchIndexByRoot[cacheKey] = indexedSkills
-                        self.rememberSkillAutocompleteMissRefresh(
-                            query: expectedQuery,
-                            cacheKey: cacheKey,
-                            indexedSkills: indexedSkills
-                        )
-                    } else {
-                        indexedSkills = cachedIndex
-                    }
-                } else {
-                    let listedSkills = try await codex.listSkills(
-                        cwds: normalizedRoot.map { [$0] },
-                        forceReload: false
-                    )
-                    guard !Task.isCancelled else { return }
-                    indexedSkills = listedSkills
-                        .filter { $0.enabled }
-                        .map(TurnSkillSearchIndexEntry.init(skill:))
-                    self.cachedSkillSearchIndexByRoot[cacheKey] = indexedSkills
-                    self.clearSkillAutocompleteMissRefreshes(cacheKey: cacheKey)
-                }
-
-                guard !Task.isCancelled else { return }
-                guard self.skillAutocompleteQuery == expectedQuery else { return }
-
-                self.skillAutocompleteItems = self.filteredSkillAutocompleteItems(
-                    for: expectedQuery,
-                    indexedSkills: indexedSkills
-                )
-                self.isSkillAutocompleteLoading = false
-                self.isSkillAutocompleteVisible = !self.skillAutocompleteItems.isEmpty
-            } catch {
-                guard self.skillAutocompleteQuery == expectedQuery else { return }
-
-                if Self.isMethodNotFoundRPCError(error) {
-                    self.unsupportedSkillsAutocompleteRoots.insert(cacheKey)
-                }
-
-                self.skillAutocompleteItems = []
-                self.isSkillAutocompleteLoading = false
-                self.isSkillAutocompleteVisible = false
-            }
-        }
-    }
-
-    // Debounces installed Codex plugin suggestions for `@plugin` composer mentions.
-    func onInputChangedForPluginAutocomplete(
-        _ text: String,
-        codex: CodexService,
-        thread: CodexThread,
-        activeTurnID: String?
-    ) {
-        guard !isComposerInteractionLocked(activeTurnID: activeTurnID),
-              codex.isConnected,
-              let root = normalizedAutocompleteRoot(for: thread),
-              let token = Self.trailingPluginAutocompleteToken(in: text) else {
-            resetPluginAutocompleteState()
-            return
-        }
-
-        resetSkillAutocompleteState()
-        resetSlashCommandState(clearPendingSelection: true)
-
-        let query = token.query.trimmingCharacters(in: .whitespacesAndNewlines)
-        let normalizedRoot = root
-        pluginAutocompleteQuery = query
-        isPluginAutocompleteVisible = true
-        let hasCachedPluginIndex = cachedPluginSearchIndexByRoot[normalizedRoot] != nil
-        let rootIsUnsupported = unsupportedPluginsAutocompleteRoots.contains(normalizedRoot)
-        isPluginAutocompleteLoading = !hasCachedPluginIndex && !rootIsUnsupported
-        if let cachedIndex = cachedPluginSearchIndexByRoot[normalizedRoot] {
-            pluginAutocompleteItems = filteredPluginAutocompleteItems(for: query, indexedPlugins: cachedIndex)
-            isPluginAutocompleteVisible = !pluginAutocompleteItems.isEmpty
-        } else {
-            pluginAutocompleteItems = []
-        }
-        pluginAutocompleteDebounceTask?.cancel()
-
-        let expectedQuery = query
-
-        pluginAutocompleteDebounceTask = Task { @MainActor [weak self] in
-            guard let self else { return }
-
-            do {
-                try await Task.sleep(nanoseconds: pluginAutocompleteDebounceNanoseconds)
-            } catch {
-                return
-            }
-
-            guard !Task.isCancelled else { return }
-
-            do {
-                if unsupportedPluginsAutocompleteRoots.contains(normalizedRoot),
-                   cachedPluginSearchIndexByRoot[normalizedRoot] == nil {
-                    guard self.pluginAutocompleteQuery == expectedQuery else { return }
-                    self.pluginAutocompleteItems = []
-                    self.isPluginAutocompleteLoading = false
-                    self.isPluginAutocompleteVisible = false
-                    return
-                }
-
-                let indexedPlugins: [TurnPluginSearchIndexEntry]
-                if let cachedIndex = self.cachedPluginSearchIndexByRoot[normalizedRoot] {
-                    indexedPlugins = cachedIndex
-                } else {
-                    let listedPlugins = try await codex.listPlugins(cwds: [normalizedRoot], forceReload: false)
-                    guard !Task.isCancelled else { return }
-                    indexedPlugins = listedPlugins
-                        .map(TurnPluginSearchIndexEntry.init(plugin:))
-                    self.cachedPluginSearchIndexByRoot[normalizedRoot] = indexedPlugins
-                }
-
-                guard !Task.isCancelled else { return }
-                guard self.pluginAutocompleteQuery == expectedQuery else { return }
-
-                self.pluginAutocompleteItems = self.filteredPluginAutocompleteItems(
-                    for: expectedQuery,
-                    indexedPlugins: indexedPlugins
-                )
-                self.isPluginAutocompleteLoading = false
-                self.isPluginAutocompleteVisible = !self.pluginAutocompleteItems.isEmpty
-            } catch {
-                guard self.pluginAutocompleteQuery == expectedQuery else { return }
-
-                if Self.isMethodNotFoundRPCError(error) {
-                    self.unsupportedPluginsAutocompleteRoots.insert(normalizedRoot)
-                }
-
-                self.pluginAutocompleteItems = []
-                self.isPluginAutocompleteLoading = false
-                self.isPluginAutocompleteVisible = false
-            }
-        }
-    }
-
-    // Replaces `@query` with `@filename` in text and adds chip above input.
-    func onSelectFileAutocomplete(_ item: CodexFuzzyFileMatch) {
-        clearComposerReviewSelectionIfNeededForNonReviewContent()
-
-        let fullPath = item.path.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            ? item.fileName
-            : item.path
-
-        // Replace @query with @filename inline in the text.
-        if let updatedInput = Self.replacingTrailingFileAutocompleteToken(
-            in: input, with: item.fileName
-        ) {
-            input = updatedInput
-        }
-
-        if !composerMentionedFiles.contains(where: { $0.path == fullPath }) {
-            composerMentionedFiles.append(
-                TurnComposerMentionedFile(fileName: item.fileName, path: fullPath)
-            )
-        }
-        resetFileAutocompleteState()
-    }
-
-    // Replaces `@query` with `@plugin` and stores the app-server mention item for turn/start.
-    func onSelectPluginAutocomplete(_ plugin: CodexPluginMetadata) {
-        clearComposerReviewSelectionIfNeededForNonReviewContent()
-
-        let normalizedPluginName = plugin.name.trimmingCharacters(in: .whitespacesAndNewlines)
-        let normalizedMentionPath = plugin.mentionPath.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !normalizedPluginName.isEmpty, !normalizedMentionPath.isEmpty else {
-            resetPluginAutocompleteState()
-            return
-        }
-
-        if let updatedInput = Self.replacingTrailingPluginAutocompleteToken(
-            in: input,
-            with: normalizedPluginName
-        ) {
-            input = updatedInput
-        }
-
-        if !composerMentionedPlugins.contains(where: { $0.path == normalizedMentionPath }) {
-            composerMentionedPlugins.append(
-                TurnComposerMentionedPlugin(
-                    name: normalizedPluginName,
-                    path: normalizedMentionPath,
-                    displayName: plugin.displayName
-                )
-            )
-        }
-
-        resetPluginAutocompleteState()
-    }
-
-    // Replaces `$query` or `/query` with the selected skill token and stores the turn/start mention.
-    func onSelectSkillAutocomplete(_ skill: CodexSkillMetadata) {
-        clearComposerReviewSelectionIfNeededForNonReviewContent()
-
-        let normalizedSkillName = skill.name.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !normalizedSkillName.isEmpty else {
-            resetSkillAutocompleteState()
-            return
-        }
-
-        if let updatedInput = Self.replacingTrailingSkillAutocompleteToken(
-            in: input, with: normalizedSkillName
-        ) {
-            input = updatedInput
-        }
-
-        let normalizedPath = skill.path?.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !composerMentionedSkills.contains(where: { $0.name.caseInsensitiveCompare(normalizedSkillName) == .orderedSame }) {
-            composerMentionedSkills.append(
-                TurnComposerMentionedSkill(
-                    name: normalizedSkillName,
-                    path: (normalizedPath?.isEmpty == false) ? normalizedPath : nil,
-                    description: skill.description
-                )
-            )
-        }
-
-        resetSkillAutocompleteState()
-    }
-
-    // Keeps `/` command discovery separate from @/$ autocomplete while supporting a bare trailing slash.
-    func onInputChangedForSlashCommandAutocomplete(
-        _ text: String,
-        activeTurnID: String?
-    ) {
-        clearComposerReviewSelectionIfNeededForInput(text)
-
-        guard !isComposerInteractionLocked(activeTurnID: activeTurnID) else {
-            resetSlashCommandState(clearPendingSelection: true)
-            return
-        }
-
-        switch slashCommandPanelState {
-        case .codeReviewTargets, .forkDestinations:
-            return
-        case .hidden, .commands:
-            break
-        }
-
-        guard let token = Self.trailingSlashCommandToken(in: text) else {
-            if case .commands = slashCommandPanelState {
-                resetSlashCommandState()
-            }
-            return
-        }
-
-        let matchingCommands = TurnComposerSlashCommand.filtered(matching: token.query)
-        guard token.query.isEmpty || !matchingCommands.isEmpty else {
-            if case .commands = slashCommandPanelState {
-                resetSlashCommandState()
-            }
-            return
-        }
-
-        resetFileAutocompleteState()
-        resetSkillAutocompleteState()
-        resetPluginAutocompleteState()
-        slashCommandPanelState = .commands(query: token.query)
-    }
-
-    // Turns the selected slash command into the matching inline composer behavior.
-    func onSelectSlashCommand(
-        _ command: TurnComposerSlashCommand,
-        availableForkDestinations: [TurnComposerForkDestination] = [.local]
-    ) {
-        switch command {
-        case .codeReview:
-            removeTrailingSlashCommandTokenFromInputIfNeeded()
-            armCodeReviewSelection(command: command, target: nil)
-        case .compact:
-            removeTrailingSlashCommandTokenFromInputIfNeeded()
-            resetSlashCommandState(clearPendingSelection: true)
-        case .feedback:
-            removeTrailingSlashCommandTokenFromInputIfNeeded()
-            resetSlashCommandState(clearPendingSelection: true)
-        case .fork:
-            slashCommandPanelState = .forkDestinations(availableForkDestinations)
-        case .goal:
-            removeTrailingSlashCommandTokenFromInputIfNeeded()
-            resetSlashCommandState(clearPendingSelection: true)
-        case .status:
-            removeTrailingSlashCommandTokenFromInputIfNeeded()
-            resetSlashCommandState(clearPendingSelection: true)
-        case .subagents:
-            armSubagentsSelection()
-        }
-    }
-
-    func onSelectCodeReviewTarget(_ target: TurnComposerReviewTarget) {
-        removeTrailingSlashCommandTokenFromInputIfNeeded()
-        armCodeReviewSelection(command: .codeReview, target: target)
-    }
-
-    // Keeps slash token cleanup and submenu dismissal consistent before a fork flow reroutes threads.
-    func onSelectForkDestination(_ destination: TurnComposerForkDestination) {
-        prepareForThreadRerouteFromSlashCommand()
-    }
-
-    func clearComposerReviewSelection() {
-        composerReviewSelection = nil
-        resetSlashCommandState()
-    }
-
-    func clearSubagentsSelection() {
-        isSubagentsSelectionArmed = false
-        resetSlashCommandState(clearPendingSelection: true)
-    }
-
-    func removeMentionedFile(id: String) {
-        if let mention = composerMentionedFiles.first(where: { $0.id == id }) {
-            let ambiguousKeys = Self.ambiguousFileNameAliasKeys(in: composerMentionedFiles)
-            let collisionKey = Self.fileNameAliasCollisionKey(for: mention.fileName)
-            let allowFileNameAliases = collisionKey.map { !ambiguousKeys.contains($0) } ?? true
-            input = Self.removingFileMentionAliases(
-                for: mention,
-                from: input,
-                allowFileNameAliases: allowFileNameAliases
-            )
-        }
-        composerMentionedFiles.removeAll(where: { $0.id == id })
-    }
-
-    func removeMentionedSkill(id: String) {
-        if let mention = composerMentionedSkills.first(where: { $0.id == id }) {
-            input = Self.removeBoundedToken("$\(mention.name)", from: input)
-            input = Self.removeBoundedToken("/\(mention.name)", from: input)
-        }
-        composerMentionedSkills.removeAll(where: { $0.id == id })
-    }
-
-    func removeMentionedPlugin(id: String) {
-        if let mention = composerMentionedPlugins.first(where: { $0.id == id }) {
-            input = Self.removeBoundedToken("@\(mention.name)", from: input)
-        }
-        composerMentionedPlugins.removeAll(where: { $0.id == id })
-    }
-
-    func openCamera(codex: CodexService) {
-        guard remainingAttachmentSlots > 0 else {
-            codex.lastErrorMessage = "You can attach up to \(maxComposerImages) images per message."
-            return
-        }
-        guard UIImagePickerController.isSourceTypeAvailable(.camera) else {
-            codex.lastErrorMessage = "Camera is not available on this device."
-            return
-        }
-        isCameraPresented = true
-    }
-
-    func enqueueCapturedImageData(_ data: Data, codex: CodexService, threadID: String) {
-        enqueuePastedImageData([data], codex: codex, threadID: threadID)
-    }
-
-    func openPhotoLibraryPicker(codex: CodexService) {
-        guard remainingAttachmentSlots > 0 else {
-            codex.lastErrorMessage = "You can attach up to \(maxComposerImages) images per message."
-            return
-        }
-
-        isPhotoPickerPresented = true
-    }
-
-    // Converts the picker results into loading slots and async image pipeline jobs.
-    func enqueuePhotoPickerItems(_ items: [PhotosPickerItem], codex: CodexService, threadID: String) {
-        guard !items.isEmpty else {
-            return
-        }
-
-        let intakePlan = TurnComposerAttachmentIntakePlan.make(
-            requestedCount: items.count,
-            remainingSlots: remainingAttachmentSlots
-        )
-
-        guard intakePlan.acceptedCount > 0 else {
-            codex.lastErrorMessage = "You can attach up to \(maxComposerImages) images per message."
-            return
-        }
-
-        let acceptedItems = Array(items.prefix(intakePlan.acceptedCount))
-        if intakePlan.hasOverflow {
-            codex.lastErrorMessage = "Only \(maxComposerImages) images are allowed per message."
-        }
-
-        clearComposerReviewSelectionIfNeededForNonReviewContent()
-
-        let attachmentJobs = acceptedItems.map { item in
-            (id: UUID().uuidString, item: item)
-        }
-        for job in attachmentJobs {
-            composerAttachments.append(TurnComposerImageAttachment(id: job.id, state: .loading))
-        }
-        saveLocalDraft(codex: codex, threadID: threadID)
-        let expectedDraftMergeRevision = codex.composerDraftMergeRevision(for: threadID)
-        let expectedDraftMergeEpoch = codex.composerDraftMergeEpoch
-        let attachmentOrder = composerAttachments.map(\.id)
-
-        for job in attachmentJobs {
-            attachmentLoadTasks[job.id] = Task { @MainActor [weak self] in
-                let state = await Self.loadComposerAttachmentState(from: job.item)
-                guard !Task.isCancelled else { return }
-                Self.completeAttachmentLoad(
-                    state,
-                    id: job.id,
-                    viewModel: self,
-                    expectedDraftMergeRevision: expectedDraftMergeRevision,
-                    expectedDraftMergeEpoch: expectedDraftMergeEpoch,
-                    attachmentOrder: attachmentOrder,
-                    codex: codex,
-                    threadID: threadID
-                )
-            }
-        }
-    }
-
-    // Reuses the picker intake pipeline so pasted images obey the same limits and processing.
-    func enqueuePastedImageData(_ imageDataItems: [Data], codex: CodexService, threadID: String) {
-        guard !imageDataItems.isEmpty else {
-            return
-        }
-
-        let intakePlan = TurnComposerAttachmentIntakePlan.make(
-            requestedCount: imageDataItems.count,
-            remainingSlots: remainingAttachmentSlots
-        )
-
-        guard intakePlan.acceptedCount > 0 else {
-            codex.lastErrorMessage = "You can attach up to \(maxComposerImages) images per message."
-            return
-        }
-
-        let acceptedItems = Array(imageDataItems.prefix(intakePlan.acceptedCount))
-        if intakePlan.hasOverflow {
-            codex.lastErrorMessage = "Only \(maxComposerImages) images are allowed per message."
-        }
-
-        clearComposerReviewSelectionIfNeededForNonReviewContent()
-
-        let attachmentJobs = acceptedItems.map { imageData in
-            (id: UUID().uuidString, imageData: imageData)
-        }
-        for job in attachmentJobs {
-            composerAttachments.append(TurnComposerImageAttachment(id: job.id, state: .loading))
-        }
-        saveLocalDraft(codex: codex, threadID: threadID)
-        let expectedDraftMergeRevision = codex.composerDraftMergeRevision(for: threadID)
-        let expectedDraftMergeEpoch = codex.composerDraftMergeEpoch
-        let attachmentOrder = composerAttachments.map(\.id)
-
-        for job in attachmentJobs {
-            attachmentLoadTasks[job.id] = Task { @MainActor [weak self] in
-                let state = await Self.loadComposerAttachmentState(fromData: job.imageData)
-                guard !Task.isCancelled else { return }
-                Self.completeAttachmentLoad(
-                    state,
-                    id: job.id,
-                    viewModel: self,
-                    expectedDraftMergeRevision: expectedDraftMergeRevision,
-                    expectedDraftMergeEpoch: expectedDraftMergeEpoch,
-                    attachmentOrder: attachmentOrder,
-                    codex: codex,
-                    threadID: threadID
-                )
-            }
-        }
-    }
-
-    private func updateComposerAttachment(
-        id: String,
-        state: TurnComposerImageAttachmentState,
-        codex: CodexService,
-        threadID: String,
-        advancesAttachmentMergeRevision: Bool = true
-    ) {
-        guard let index = composerAttachments.firstIndex(where: { $0.id == id }) else {
-            return
-        }
-
-        composerAttachments[index].state = state
-        saveLocalDraft(
-            codex: codex,
-            threadID: threadID,
-            persistToDisk: true,
-            advancesAttachmentMergeRevision: advancesAttachmentMergeRevision
-        )
-    }
-
-    // Routes a finished decode into a surviving tile, or into the saved draft if it is still merge-safe.
-    static func completeAttachmentLoad(
-        _ state: TurnComposerImageAttachmentState,
-        id attachmentID: String,
-        viewModel: TurnViewModel?,
-        expectedDraftMergeRevision: Int,
-        expectedDraftMergeEpoch: Int = 0,
-        attachmentOrder: [String] = [],
-        codex: CodexService,
-        threadID: String
-    ) {
-        guard codex.composerDraftMergeEpoch == expectedDraftMergeEpoch else {
-            viewModel?.attachmentLoadTasks[attachmentID] = nil
-            return
-        }
-
-        if let viewModel {
-            if viewModel.detachedAttachmentLoadIDs.remove(attachmentID) != nil {
-                if state == .failed,
-                   viewModel.composerAttachments.contains(where: { $0.id == attachmentID }) {
-                    viewModel.updateComposerAttachment(
-                        id: attachmentID,
-                        state: state,
-                        codex: codex,
-                        threadID: threadID,
-                        advancesAttachmentMergeRevision: false
-                    )
-                    return
-                }
-                mergeDecodedAttachmentIntoSavedDraft(
-                    state,
-                    id: attachmentID,
-                    expectedDraftMergeRevision: expectedDraftMergeRevision,
-                    expectedDraftMergeEpoch: expectedDraftMergeEpoch,
-                    attachmentOrder: attachmentOrder,
-                    codex: codex,
-                    threadID: threadID
-                )
-                return
-            }
-            defer { viewModel.attachmentLoadTasks[attachmentID] = nil }
-            guard viewModel.composerAttachments.contains(where: { $0.id == attachmentID }) else {
-                return
-            }
-            viewModel.updateComposerAttachment(
-                id: attachmentID,
-                state: state,
-                codex: codex,
-                threadID: threadID,
-                advancesAttachmentMergeRevision: false
-            )
-            return
-        }
-        mergeDecodedAttachmentIntoSavedDraft(
-            state,
-            id: attachmentID,
-            expectedDraftMergeRevision: expectedDraftMergeRevision,
-            expectedDraftMergeEpoch: expectedDraftMergeEpoch,
-            attachmentOrder: attachmentOrder,
-            codex: codex,
-            threadID: threadID
-        )
-    }
-
-    // The draft snapshot saved on disappear only keeps .ready attachments, so a late decode
-    // merges only while the pending loading attachment and Mac-scoped draft storage still match.
-    private static func mergeDecodedAttachmentIntoSavedDraft(
-        _ state: TurnComposerImageAttachmentState,
-        id attachmentID: String,
-        expectedDraftMergeRevision: Int,
-        expectedDraftMergeEpoch: Int,
-        attachmentOrder: [String],
-        codex: CodexService,
-        threadID: String
-    ) {
-        guard case .ready = state else { return }
-        guard codex.composerDraftMergeEpoch == expectedDraftMergeEpoch else { return }
-        guard codex.composerDraftMergeRevision(for: threadID) == expectedDraftMergeRevision else { return }
-        guard codex.canMergePendingComposerAttachment(id: attachmentID, for: threadID) else { return }
-        let existing = codex.composerDraft(for: threadID)
-        var attachments = existing?.attachments ?? []
-        guard !attachments.contains(where: { $0.id == attachmentID }) else {
-            codex.markPendingComposerAttachmentMerged(id: attachmentID, for: threadID)
-            return
-        }
-        attachments.append(TurnComposerImageAttachment(id: attachmentID, state: state))
-        attachments = orderedDraftAttachments(attachments, attachmentOrder: attachmentOrder)
-
-        let merged = TurnComposerLocalDraft(
-            input: existing?.input ?? "",
-            mentionedFiles: existing?.mentionedFiles ?? [],
-            mentionedSkills: existing?.mentionedSkills ?? [],
-            mentionedPlugins: existing?.mentionedPlugins ?? [],
-            attachments: attachments,
-            reviewSelection: existing?.reviewSelection,
-            isPlanModeArmed: existing?.isPlanModeArmed ?? false,
-            isSubagentsSelectionArmed: existing?.isSubagentsSelectionArmed ?? false,
-            updatedAt: Date()
-        )
-        codex.setComposerDraft(
-            merged,
-            for: threadID,
-            persistToDisk: true,
-            advancesAttachmentMergeRevision: false
-        )
-        codex.markPendingComposerAttachmentMerged(id: attachmentID, for: threadID)
-    }
-
-    private static func orderedDraftAttachments(
-        _ attachments: [TurnComposerImageAttachment],
-        attachmentOrder: [String]
-    ) -> [TurnComposerImageAttachment] {
-        guard !attachmentOrder.isEmpty else {
-            return attachments
-        }
-
-        var orderByID: [String: Int] = [:]
-        for (index, id) in attachmentOrder.enumerated() where orderByID[id] == nil {
-            orderByID[id] = index
-        }
-
-        return attachments.enumerated()
-            .sorted { lhs, rhs in
-                let lhsOrder = orderByID[lhs.element.id] ?? Int.max
-                let rhsOrder = orderByID[rhs.element.id] ?? Int.max
-                if lhsOrder != rhsOrder {
-                    return lhsOrder < rhsOrder
-                }
-                return lhs.offset < rhs.offset
-            }
-            .map(\.element)
     }
 
     // Sends a composer payload, queueing follow-ups while the current run is still active.
@@ -1654,8 +877,6 @@ final class TurnViewModel {
         clearComposer()
 
         Task { @MainActor in
-            defer { isSending = false }
-
             let stillBusy = await refreshBusyStateIfNeeded(codex: codex, threadID: threadID, wasBusy: threadBusy)
             if stillBusy {
                 await performBusyThreadSend(
@@ -1664,9 +885,13 @@ final class TurnViewModel {
                     codex: codex,
                     threadID: threadID
                 )
+                // The run can finish during config/read, while isSending holds the queue.
+                isSending = false
+                flushQueueIfPossible(codex: codex, threadID: threadID)
                 return
             }
 
+            defer { isSending = false }
             if queuePaused, let queuedDraft {
                 appendQueuedDraft(queuedDraft, codex: codex, threadID: threadID)
                 clearLocalDraft(codex: codex, threadID: threadID, persistToDisk: true)
@@ -1784,6 +1009,8 @@ final class TurnViewModel {
         codex: CodexService,
         subscriptions: SubscriptionService?
     ) -> PendingTurnSend? {
+        do { try validateUploadDevice(composerMentionedFiles, codex: codex) }
+        catch { codex.lastErrorMessage = error.localizedDescription; return nil }
         let payload = buildPayloadWithMentions()
         let attachments = readyComposerAttachments
         let skillMentions = composerMentionedSkills.map {
@@ -1795,7 +1022,7 @@ final class TurnViewModel {
         let reviewSelection = composerReviewSelection
 
         guard (!payload.isEmpty || !attachments.isEmpty || reviewSelection != nil || !skillMentions.isEmpty || !mentionMentions.isEmpty),
-              !isSending,
+              !isSending, steeringDraftID == nil,
               codex.isConnected,
               !hasBlockingAttachmentState else {
             return nil
@@ -1914,6 +1141,7 @@ final class TurnViewModel {
         threadID: String,
         preAppendedMessage: CodexPreAppendedTurnMessage? = nil
     ) async throws {
+        try validateUploadDevice(pendingSend.rawFileMentions, codex: codex)
         if let reviewSelection = pendingSend.rawReviewSelection {
             try await codex.startReview(
                 threadId: threadID,
@@ -1979,6 +1207,7 @@ final class TurnViewModel {
             defer { isSending = false }
 
             do {
+                try validateUploadDevice(nextDraft.rawFileMentions, codex: codex)
                 try await codex.startTurn(
                     userInput: nextDraft.text,
                     threadId: threadID,
@@ -2017,6 +1246,11 @@ final class TurnViewModel {
 
     // Sends one queued draft into the active turn without disturbing the rest of the queue.
     func steerQueuedDraft(id: String, codex: CodexService, threadID: String) {
+        guard !isSending else { return }
+        beginSteeringQueuedDraft(id: id, codex: codex, threadID: threadID)
+    }
+
+    private func beginSteeringQueuedDraft(id: String, codex: CodexService, threadID: String) {
         guard codex.isConnected,
               steeringDraftID == nil,
               isThreadBusy(codex: codex, threadID: threadID),
@@ -2032,8 +1266,11 @@ final class TurnViewModel {
             var didDispatch = false
 
             do {
+                try validateUploadDevice(draft.rawFileMentions, codex: codex)
                 let fileMentions = confirmedFileMentionPaths(from: draft.rawFileMentions)
-                let stillBusy = await refreshBusyStateIfNeeded(codex: codex, threadID: threadID, wasBusy: true)
+                let stillBusy = await refreshBusyStateIfNeeded(
+                    codex: codex, threadID: threadID, wasBusy: isThreadBusy(codex: codex, threadID: threadID)
+                )
                 if stillBusy {
                     let expectedTurnID = try await resolveSteerExpectedTurnID(codex: codex, threadID: threadID)
                     do {
@@ -2246,7 +1483,7 @@ final class TurnViewModel {
 
     // Nonisolated so decode/resize/encode run on the global executor, not the main actor:
     // callers await from @MainActor tasks and only the UI update hops back to main.
-    private nonisolated static func loadComposerAttachmentState(from item: PhotosPickerItem) async -> TurnComposerImageAttachmentState {
+    nonisolated static func loadComposerAttachmentState(from item: PhotosPickerItem) async -> TurnComposerImageAttachmentState {
         do {
             guard let data = try await item.loadTransferable(type: Data.self),
                   !data.isEmpty else {
@@ -2258,7 +1495,7 @@ final class TurnViewModel {
         }
     }
 
-    private nonisolated static func loadComposerAttachmentState(fromData data: Data) async -> TurnComposerImageAttachmentState {
+    nonisolated static func loadComposerAttachmentState(fromData data: Data) async -> TurnComposerImageAttachmentState {
         guard let attachment = TurnAttachmentPipeline.makeAttachment(from: data) else {
             return .failed
         }
@@ -2741,7 +1978,7 @@ final class TurnViewModel {
         return (trimmedValue as NSString).deletingPathExtension
     }
 
-    private static func fileNameAliasCollisionKey(for fileName: String) -> String? {
+    static func fileNameAliasCollisionKey(for fileName: String) -> String? {
         let trimmedName = fileName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedName.isEmpty else {
             return nil
@@ -2758,7 +1995,7 @@ final class TurnViewModel {
         return normalizedExtension.isEmpty ? tokenKey : "\(tokenKey).\(normalizedExtension)"
     }
 
-    private static func isMethodNotFoundRPCError(_ error: Error) -> Bool {
+    static func isMethodNotFoundRPCError(_ error: Error) -> Bool {
         let message = error.localizedDescription.lowercased()
         return message.contains("method not found")
             || message.contains("unsupported")
@@ -2766,7 +2003,7 @@ final class TurnViewModel {
     }
 
     // Filters pre-indexed skills while ranking name matches above description-only matches.
-    private func filteredSkillAutocompleteItems(
+    func filteredSkillAutocompleteItems(
         for query: String,
         indexedSkills: [TurnSkillSearchIndexEntry]
     ) -> [CodexSkillMetadata] {
@@ -2791,7 +2028,7 @@ final class TurnViewModel {
         return Array(filtered.prefix(maxSkillAutocompleteItems))
     }
 
-    private func shouldRefreshSkillAutocompleteMiss(
+    func shouldRefreshSkillAutocompleteMiss(
         query: String,
         cachedItems: [CodexSkillMetadata],
         cacheKey: String
@@ -2807,7 +2044,7 @@ final class TurnViewModel {
         return true
     }
 
-    private func rememberSkillAutocompleteMissRefresh(
+    func rememberSkillAutocompleteMissRefresh(
         query: String,
         cacheKey: String,
         indexedSkills: [TurnSkillSearchIndexEntry]
@@ -2821,7 +2058,7 @@ final class TurnViewModel {
         }
     }
 
-    private func clearSkillAutocompleteMissRefreshes(cacheKey: String) {
+    func clearSkillAutocompleteMissRefreshes(cacheKey: String) {
         let prefix = "\(cacheKey)\u{0}"
         forceRefreshedSkillMissKeys = Set(forceRefreshedSkillMissKeys.filter { !$0.hasPrefix(prefix) })
     }
@@ -2831,7 +2068,7 @@ final class TurnViewModel {
         return "\(cacheKey)\u{0}\(normalizedQuery)"
     }
 
-    private func filteredPluginAutocompleteItems(
+    func filteredPluginAutocompleteItems(
         for query: String,
         indexedPlugins: [TurnPluginSearchIndexEntry]
     ) -> [CodexPluginMetadata] {
@@ -2842,15 +2079,15 @@ final class TurnViewModel {
         return Array(filtered.prefix(maxPluginAutocompleteItems))
     }
 
-    private func normalizedAutocompleteRoot(for thread: CodexThread) -> String? {
+    func normalizedAutocompleteRoot(for thread: CodexThread) -> String? {
         thread.gitWorkingDirectory
     }
 
-    private func autocompleteCacheKey(forRoot root: String?) -> String {
+    func autocompleteCacheKey(forRoot root: String?) -> String {
         root ?? "__global__"
     }
 
-    private func fileAutocompleteCancellationToken(for threadID: String) -> String {
+    func fileAutocompleteCancellationToken(for threadID: String) -> String {
         "ios-at-file-\(threadID)"
     }
 
@@ -2875,7 +2112,7 @@ final class TurnViewModel {
         codex.threadHasActiveOrRunningTurn(threadID)
     }
 
-    // Queues normal follow-ups while a run is active; explicit steer stays behind the queued-draft action.
+    // Consult the host at send time so desktop edits apply to the next follow-up.
     private func performBusyThreadSend(
         _ pendingSend: PendingTurnSend,
         queuedDraft: QueuedTurnDraft?,
@@ -2895,10 +2132,25 @@ final class TurnViewModel {
             return
         }
 
+        let behavior: CodexFollowUpBehavior
+        do {
+            if codex.usesOpenCodeRuntime(threadId: threadID) || isQueuePaused(codex: codex, threadID: threadID) {
+                behavior = .queue
+            } else {
+                behavior = try await codex.readFollowUpBehavior()
+            }
+        } catch {
+            restorePendingSendOnFailure(pendingSend, error: error, codex: codex, draftThreadID: threadID)
+            return
+        }
+
         isPlanModeArmed = false
         isAwaitingAssistantResponse = true
         appendQueuedDraft(queuedDraft, codex: codex, threadID: threadID)
         clearLocalDraft(codex: codex, threadID: threadID, persistToDisk: true)
+        if behavior == .steer {
+            beginSteeringQueuedDraft(id: queuedDraft.id, codex: codex, threadID: threadID)
+        }
     }
 
     // Sends the already-cleared composer payload and restores exact raw state if startTurn fails.
@@ -2936,12 +2188,18 @@ final class TurnViewModel {
         isPlanModeArmed = pendingSend.collaborationMode == .plan
     }
 
+    private func validateUploadDevice(_ files: [TurnComposerMentionedFile], codex: CodexService) throws {
+        if files.compactMap(\.uploadedDeviceID).contains(where: { $0 != codex.secureSession?.macDeviceId }) {
+            throw CodexServiceError.invalidInput(String(localized: "Select the files again for this device."))
+        }
+    }
+
     // Carries only autocomplete-confirmed file selections into the timeline renderer.
     private func confirmedFileMentionPaths(from mentions: [TurnComposerMentionedFile]) -> [String] {
         var uniquePaths: [String] = []
         var seenPaths: Set<String> = []
 
-        for mention in mentions {
+        for mention in mentions where mention.uploadedDeviceID == nil {
             let path = mention.path.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !path.isEmpty, seenPaths.insert(path).inserted else {
                 continue
@@ -3037,7 +2295,7 @@ final class TurnViewModel {
     // These reset helpers run on every keystroke; @Observable fires invalidations even for
     // same-value writes, and TurnView's body reads the visibility flags, so unguarded writes
     // would re-render the whole timeline per keystroke (very costly mid-stream).
-    private func resetFileAutocompleteState() {
+    func resetFileAutocompleteState() {
         fileAutocompleteDebounceTask?.cancel()
         fileAutocompleteDebounceTask = nil
         if !fileAutocompleteItems.isEmpty { fileAutocompleteItems = [] }
@@ -3046,7 +2304,7 @@ final class TurnViewModel {
         if !fileAutocompleteQuery.isEmpty { fileAutocompleteQuery = "" }
     }
 
-    private func resetSkillAutocompleteState() {
+    func resetSkillAutocompleteState() {
         skillAutocompleteDebounceTask?.cancel()
         skillAutocompleteDebounceTask = nil
         if !skillAutocompleteItems.isEmpty { skillAutocompleteItems = [] }
@@ -3056,7 +2314,7 @@ final class TurnViewModel {
         if skillAutocompleteTrigger != "$" { skillAutocompleteTrigger = "$" }
     }
 
-    private func resetPluginAutocompleteState() {
+    func resetPluginAutocompleteState() {
         pluginAutocompleteDebounceTask?.cancel()
         pluginAutocompleteDebounceTask = nil
         if !pluginAutocompleteItems.isEmpty { pluginAutocompleteItems = [] }
@@ -3065,7 +2323,7 @@ final class TurnViewModel {
         if !pluginAutocompleteQuery.isEmpty { pluginAutocompleteQuery = "" }
     }
 
-    private func resetSlashCommandState(
+    func resetSlashCommandState(
         clearPendingSelection: Bool = false,
         clearConfirmedSelection: Bool = false
     ) {
@@ -3080,14 +2338,14 @@ final class TurnViewModel {
     }
 
     // Normalizes the composer when a slash action is accepted so the helper token does not leak into the draft.
-    private func removeTrailingSlashCommandTokenFromInputIfNeeded() {
+    func removeTrailingSlashCommandTokenFromInputIfNeeded() {
         if let updatedInput = Self.removingTrailingSlashCommandToken(in: input) {
             input = updatedInput
         }
     }
 
     // Arms the inline review flow while keeping its state transitions in one place.
-    private func armCodeReviewSelection(
+    func armCodeReviewSelection(
         command: TurnComposerSlashCommand,
         target: TurnComposerReviewTarget?
     ) {
@@ -3101,14 +2359,14 @@ final class TurnViewModel {
     }
 
     // Arms the composer-level subagents chip without leaking a slash token into the draft.
-    private func armSubagentsSelection() {
+    func armSubagentsSelection() {
         removeTrailingSlashCommandTokenFromInputIfNeeded()
         clearComposerReviewSelectionIfNeededForNonReviewContent()
         isSubagentsSelectionArmed = true
         resetSlashCommandState(clearPendingSelection: true)
     }
 
-    private func clearComposerReviewSelectionIfNeededForInput(_ text: String) {
+    func clearComposerReviewSelectionIfNeededForInput(_ text: String) {
         guard composerReviewSelection?.target != nil else {
             return
         }
@@ -3118,7 +2376,7 @@ final class TurnViewModel {
         }
     }
 
-    private func clearComposerReviewSelectionIfNeededForNonReviewContent() {
+    func clearComposerReviewSelectionIfNeededForNonReviewContent() {
         guard composerReviewSelection?.target != nil else {
             return
         }
@@ -3126,7 +2384,7 @@ final class TurnViewModel {
         clearComposerReviewSelection()
     }
 
-    private static func turnComposerReviewTarget(
+    static func turnComposerReviewTarget(
         for target: CodexPendingCodeReviewTarget
     ) -> TurnComposerReviewTarget {
         switch target {
@@ -3159,7 +2417,7 @@ final class TurnViewModel {
         if !composerMentionedFiles.isEmpty {
             let ambiguousKeys = Self.ambiguousFileNameAliasKeys(in: composerMentionedFiles)
 
-            for mention in composerMentionedFiles {
+            for mention in composerMentionedFiles where mention.uploadedDeviceID == nil {
                 let collisionKey = Self.fileNameAliasCollisionKey(for: mention.fileName)
                 let allowFileNameAliases = collisionKey.map { !ambiguousKeys.contains($0) } ?? true
                 text = Self.replacingFileMentionAliases(
@@ -3170,10 +2428,9 @@ final class TurnViewModel {
             }
         }
 
-        return Self.applyingSubagentsSelection(
-            to: text,
-            isSelected: isSubagentsSelectionArmed
-        )
+        text = Self.applyingSubagentsSelection(to: text, isSelected: isSubagentsSelectionArmed)
+        let files = composerMentionedFiles.filter { $0.uploadedDeviceID != nil }
+        return CodexUserFileEnvelope.wrapping(text, files: files.map { .init(name: $0.fileName, path: $0.path) })
     }
 
     // Reuses the git base-branch selector so review requests stay aligned with the visible compare target.
@@ -3248,390 +2505,6 @@ final class TurnViewModel {
 
     // MARK: - Git Actions
 
-    func triggerGitAction(
-        _ action: TurnGitActionKind,
-        codex: CodexService,
-        workingDirectory: String?,
-        threadID: String,
-        activeTurnID: String?
-    ) {
-        guard !isRunningGitAction else { return }
-        runningGitAction = action
-        beginGitActionProgress(action)
-
-        Task { @MainActor [weak self] in
-            guard let self else { return }
-            defer {
-                self.runningGitAction = nil
-                self.gitActionProgress = nil
-                self.inlineCommitAndPushPhase = nil
-            }
-
-            let gitService = GitActionsService(codex: codex, workingDirectory: workingDirectory)
-            let gitWriterModel = codex.gitWriterModelIdentifier()
-
-            do {
-                switch action {
-                case .initialize:
-                    let result = try await gitService.initializeRepository()
-                    if let status = result.status {
-                        applyGitRepoSync(status)
-                    }
-                    let branchesResult = try? await gitService.branchesWithStatus()
-                    if let branchesResult {
-                        applyGitBranchTargets(branchesResult)
-                    }
-
-                case .syncNow:
-                    let result = try await gitService.status()
-                    applyGitRepoSync(result)
-                    if result.state == "behind_only" {
-                        let pullResult = try await gitService.pull()
-                        if let status = pullResult.status {
-                            applyGitRepoSync(status)
-                        }
-                    } else if result.state == "dirty_and_behind" {
-                        gitSyncAlert = TurnGitSyncAlert(
-                            title: String(localized: "Local changes need attention"),
-                            message: "You have local changes and the remote branch moved ahead. Pull with rebase only if you're ready to reconcile those changes.",
-                            action: .pullRebase
-                        )
-                    }
-
-                case .commit:
-                    let result = try await runStackedGitAction(
-                        .commit,
-                        gitService: gitService,
-                        model: gitWriterModel
-                    )
-                    if let status = result.status { applyGitRepoSync(status) }
-                    presentGitActionSuccess(.init(
-                        kind: .commit,
-                        title: String(localized: "Committed"),
-                        subtitle: result.status?.currentBranch
-                    ))
-
-                case .push:
-                    let result = try await runStackedGitAction(
-                        .push,
-                        gitService: gitService,
-                        model: gitWriterModel
-                    )
-                    handleSuccessfulStackedGitAction(
-                        result,
-                        codex: codex,
-                        workingDirectory: workingDirectory,
-                        threadID: threadID
-                    )
-                    presentGitActionSuccess(.init(
-                        kind: .push,
-                        title: String(localized: "Pushed"),
-                        subtitle: result.status?.currentBranch
-                    ))
-
-                case .commitAndPush:
-                    guard gitRepoSync?.hasPushRemote == true else {
-                        throw GitActionsError.bridgeError(
-                            code: "no_remote",
-                            message: String(localized: "Add a Git remote before using Commit & Push.")
-                        )
-                    }
-                    let result = try await runStackedGitAction(
-                        .commitAndPush,
-                        gitService: gitService,
-                        model: gitWriterModel
-                    )
-                    handleSuccessfulStackedGitAction(result, codex: codex, workingDirectory: workingDirectory, threadID: threadID)
-                    presentGitActionSuccess(.init(
-                        kind: .push,
-                        title: String(localized: "Commit & push complete"),
-                        subtitle: result.status?.currentBranch
-                    ))
-
-                case .commitPushCreatePR:
-                    let result = try await runStackedGitAction(
-                        .commitPushCreatePR,
-                        gitService: gitService,
-                        model: gitWriterModel
-                    )
-                    handleSuccessfulStackedGitAction(result, codex: codex, workingDirectory: workingDirectory, threadID: threadID)
-                    presentGitActionSuccess(.init(
-                        kind: .pullRequest(url: result.pullRequest.url),
-                        title: String(localized: "Pull request opened"),
-                        subtitle: result.pullRequest.url
-                    ))
-
-                case .createPR:
-                    if let validationMessage = createPullRequestValidationMessage {
-                        throw GitActionsError.bridgeError(code: "pull_request_unavailable", message: validationMessage)
-                    }
-                    let result = try await runStackedGitAction(
-                        .createPR,
-                        gitService: gitService,
-                        model: gitWriterModel
-                    )
-                    handleSuccessfulStackedGitAction(result, codex: codex, workingDirectory: workingDirectory, threadID: threadID)
-                    presentGitActionSuccess(.init(
-                        kind: .pullRequest(url: result.pullRequest.url),
-                        title: String(localized: "Pull request opened"),
-                        subtitle: result.pullRequest.url
-                    ))
-
-                case .discardRuntimeChangesAndSync:
-                    let unpushedCommitWarning: String
-                    if let repoSync = gitRepoSync, repoSync.aheadCount > 0 {
-                        let commitLabel = repoSync.aheadCount == 1 ? "1 local commit" : "\(repoSync.aheadCount) local commits"
-                        unpushedCommitWarning = " This also deletes \(commitLabel) that have not been pushed."
-                    } else {
-                        unpushedCommitWarning = ""
-                    }
-                    gitSyncAlert = TurnGitSyncAlert(
-                        title: String(localized: "Discard local changes?"),
-                        message: "This resets the current branch to match the remote and removes local uncommitted changes.\(unpushedCommitWarning) This cannot be undone from the app.",
-                        buttons: [
-                            TurnGitSyncAlertButton(title: String(localized: "Cancel"), role: .cancel, action: .dismissOnly),
-                            TurnGitSyncAlertButton(title: String(localized: "Discard Changes"), role: .destructive, action: .discardRuntimeChanges)
-                        ]
-                    )
-                }
-            } catch let error as GitActionsError {
-                switch error {
-                case .bridgeError(let code, _) where code == "nothing_to_commit":
-                    isShowingNothingToCommitAlert = true
-                default:
-                    gitSyncAlert = TurnGitSyncAlert(
-                        title: String(localized: "Git Error"),
-                        message: error.errorDescription ?? "Operation failed.",
-                        action: .dismissOnly
-                    )
-                }
-            } catch {
-                gitSyncAlert = TurnGitSyncAlert(
-                    title: String(localized: "Git Error"),
-                    message: error.localizedDescription,
-                    action: .dismissOnly
-                )
-            }
-        }
-    }
-
-    func inlineCommitAndPush(codex: CodexService, workingDirectory: String?, threadID: String) {
-        guard !isRunningGitAction else { return }
-        runningGitAction = .commitAndPush
-        beginGitActionProgress(.commitAndPush)
-        inlineCommitAndPushPhase = .committing
-
-        Task { @MainActor [weak self] in
-            guard let self else { return }
-            defer {
-                self.runningGitAction = nil
-                self.gitActionProgress = nil
-                self.inlineCommitAndPushPhase = nil
-            }
-
-            let gitService = GitActionsService(codex: codex, workingDirectory: workingDirectory)
-            let gitWriterModel = codex.gitWriterModelIdentifier()
-            do {
-                let result = try await runStackedGitAction(
-                    .commitAndPush,
-                    gitService: gitService,
-                    model: gitWriterModel
-                )
-                handleSuccessfulStackedGitAction(
-                    result,
-                    codex: codex,
-                    workingDirectory: workingDirectory,
-                    threadID: threadID
-                )
-                presentGitActionSuccess(.init(
-                    kind: .push,
-                    title: String(localized: "Commit & push complete"),
-                    subtitle: result.status?.currentBranch
-                ))
-            } catch let error as GitActionsError {
-                switch error {
-                case .bridgeError(let code, _) where code == "nothing_to_commit":
-                    isShowingNothingToCommitAlert = true
-                default:
-                    gitSyncAlert = TurnGitSyncAlert(
-                        title: String(localized: "Git Error"),
-                        message: error.errorDescription ?? "Operation failed.",
-                        action: .dismissOnly
-                    )
-                }
-            } catch {
-                gitSyncAlert = TurnGitSyncAlert(
-                    title: String(localized: "Git Error"),
-                    message: error.localizedDescription,
-                    action: .dismissOnly
-                )
-            }
-        }
-    }
-
-    // Centralizes the mobile-to-bridge mapping for stacked Git publishing actions.
-    // Drives `gitActionProgress` so the toast can reflect the live phase reported by the bridge.
-    private func runStackedGitAction(
-        _ action: TurnGitActionKind,
-        gitService: GitActionsService,
-        model: String?
-    ) async throws -> GitStackedActionResult {
-        guard let actionIdentifier = action.stackedActionIdentifier else {
-            throw GitActionsError.bridgeError(code: "invalid_git_action", message: String(localized: "Unsupported Git action."))
-        }
-
-        let baseBranch = gitDefaultBranch.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
-        let latestRepoSync = (try? await gitService.status()) ?? gitRepoSync
-        if let latestRepoSync {
-            applyGitRepoSync(latestRepoSync)
-        }
-        let branch = (latestRepoSync?.currentBranch ?? currentGitBranch).trimmingCharacters(in: .whitespacesAndNewlines)
-        let shouldCreateFeatureBranch = action == .commitPushCreatePR && (baseBranch.map { branch == $0 } ?? false)
-
-        let hasWorkingTreeChanges = latestRepoSync?.isDirty ?? true
-        let wantsCommitStep = action == .commit || ((action == .commitAndPush || action == .commitPushCreatePR) && hasWorkingTreeChanges)
-        let needsCommitMessageGeneration = wantsCommitStep
-        // Recompute the plan now that we know the feature-branch decision and commit-message intent.
-        recomputeGitActionPlannedPhases(
-            for: action,
-            hasCustomCommitMessage: !needsCommitMessageGeneration,
-            willCreateFeatureBranch: shouldCreateFeatureBranch,
-            hasWorkingTreeChanges: hasWorkingTreeChanges
-        )
-
-        let commitMessage: String?
-        if needsCommitMessageGeneration {
-            advanceGitActionPhase(to: .generatingCommit)
-            commitMessage = await generatedGitCommitMessageOrNil(gitService: gitService, model: model)
-            completeGitActionPhase(.generatingCommit)
-        } else {
-            commitMessage = nil
-        }
-
-        return try await gitService.runStackedAction(
-            action: actionIdentifier,
-            commitMessage: commitMessage,
-            model: model,
-            baseBranch: baseBranch,
-            featureBranch: shouldCreateFeatureBranch,
-            onProgress: { [weak self] phase, status in
-                self?.applyGitActionProgressEvent(phase: phase, status: status)
-            }
-        )
-    }
-
-    // MARK: Progress + success helpers
-
-    private func beginGitActionProgress(_ action: TurnGitActionKind) {
-        gitActionSuccessDismissTask?.cancel()
-        gitActionSuccessDismissTask = nil
-        gitActionSuccess = nil
-        inlineCommitAndPushPhase = nil
-        let phases = action.plannedPhases(
-            repoSync: gitRepoSync,
-            hasCustomCommitMessage: false,
-            willCreateFeatureBranch: false,
-            hasWorkingTreeChanges: gitRepoSync?.isDirty
-        )
-        gitActionProgress = TurnGitActionProgress(action: action, plannedPhases: phases)
-    }
-
-    private func recomputeGitActionPlannedPhases(
-        for action: TurnGitActionKind,
-        hasCustomCommitMessage: Bool,
-        willCreateFeatureBranch: Bool,
-        hasWorkingTreeChanges: Bool? = nil
-    ) {
-        guard var progress = gitActionProgress, progress.action == action else { return }
-        let phases = action.plannedPhases(
-            repoSync: gitRepoSync,
-            hasCustomCommitMessage: hasCustomCommitMessage,
-            willCreateFeatureBranch: willCreateFeatureBranch,
-            hasWorkingTreeChanges: hasWorkingTreeChanges
-        )
-        progress = TurnGitActionProgress(
-            action: action,
-            plannedPhases: phases,
-            currentPhase: progress.currentPhase,
-            completedPhases: progress.completedPhases.intersection(phases),
-            skippedPhases: progress.skippedPhases.intersection(phases)
-        )
-        gitActionProgress = progress
-    }
-
-    private func advanceGitActionPhase(to phase: TurnGitActionPhase) {
-        guard var progress = gitActionProgress else { return }
-        progress.currentPhase = phase
-        gitActionProgress = progress
-    }
-
-    private func completeGitActionPhase(_ phase: TurnGitActionPhase) {
-        guard var progress = gitActionProgress else { return }
-        progress.completedPhases.insert(phase)
-        if progress.currentPhase == phase {
-            progress.currentPhase = nil
-        }
-        gitActionProgress = progress
-    }
-
-    private func applyGitActionProgressEvent(
-        phase: TurnGitActionPhase,
-        status: TurnGitActionPhaseStatus
-    ) {
-        guard var progress = gitActionProgress else { return }
-        switch status {
-        case .started:
-            progress.currentPhase = phase
-            // Mirror the bridge's commit phase to the inline button title.
-            if phase == .commit {
-                inlineCommitAndPushPhase = .committing
-            } else if phase == .push {
-                inlineCommitAndPushPhase = .pushing
-            }
-        case .completed:
-            progress.completedPhases.insert(phase)
-            progress.skippedPhases.remove(phase)
-            if progress.currentPhase == phase {
-                progress.currentPhase = nil
-            }
-        case .skipped:
-            progress.skippedPhases.insert(phase)
-            if progress.currentPhase == phase {
-                progress.currentPhase = nil
-            }
-        }
-        gitActionProgress = progress
-    }
-
-    private func presentGitActionSuccess(_ success: TurnGitActionSuccess) {
-        gitActionSuccess = success
-        gitActionSuccessDismissTask?.cancel()
-        gitActionSuccessDismissTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(nanoseconds: 6_000_000_000)
-            guard !Task.isCancelled else { return }
-            guard let self, self.gitActionSuccess?.id == success.id else { return }
-            self.gitActionSuccess = nil
-        }
-    }
-
-    func dismissGitActionSuccess() {
-        gitActionSuccessDismissTask?.cancel()
-        gitActionSuccessDismissTask = nil
-        gitActionSuccess = nil
-    }
-
-    // AI writing is a polish layer; Git actions must still work when the writer is unavailable.
-    private func generatedGitCommitMessageOrNil(
-        gitService: GitActionsService,
-        model: String?
-    ) async -> String? {
-        do {
-            return try await gitService.generateCommitMessage(model: model).fullMessage
-        } catch {
-            return nil
-        }
-    }
-
 }
 
 struct TurnComposerMentionedFile: Identifiable, Codable, Equatable, Sendable {
@@ -3639,7 +2512,10 @@ struct TurnComposerMentionedFile: Identifiable, Codable, Equatable, Sendable {
     let fileName: String
     let path: String
 
-    init(id: String = UUID().uuidString, fileName: String, path: String) {
+    let uploadedDeviceID: String?
+
+    init(id: String = UUID().uuidString, fileName: String, path: String, uploadedDeviceID: String? = nil) {
+        self.uploadedDeviceID = uploadedDeviceID
         self.id = id
         self.fileName = fileName
         self.path = path
@@ -3696,7 +2572,7 @@ private struct TurnTrailingToken: Equatable {
     let tokenRange: Range<String.Index>
 }
 
-private struct TurnSkillSearchIndexEntry: Equatable {
+struct TurnSkillSearchIndexEntry: Equatable {
     let skill: CodexSkillMetadata
     let name: String
     let displayName: String
@@ -3729,7 +2605,7 @@ private struct TurnSkillSearchIndexEntry: Equatable {
     }
 }
 
-private struct TurnPluginSearchIndexEntry: Equatable {
+struct TurnPluginSearchIndexEntry: Equatable {
     let plugin: CodexPluginMetadata
     let searchBlob: String
 
@@ -3739,7 +2615,7 @@ private struct TurnPluginSearchIndexEntry: Equatable {
     }
 }
 
-private extension String {
+extension String {
     var nilIfEmpty: String? {
         isEmpty ? nil : self
     }

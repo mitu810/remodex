@@ -8,6 +8,7 @@
 "%lld tool calls" = "%lld 次工具调用";
 "%lld%% left" = "剩余 %lld%%";
 "1 tool call" = "1 次工具调用";
+"A Codex task or sign-in is still active on this device. Finish it before switching accounts. This does not mean the current account is signed out." = "此设备仍有 Codex 任务或登录流程未结束，结束后再切换账号。这不表示当前账号未登录。";
 "A lightweight relay that securely connects your device to your iPhone." = "轻量级中继服务，帮助配对设备与 iPhone 安全连接。";
 "A lightweight WebSocket server that routes messages between your iPhone and your device." = "轻量级 WebSocket 服务器，在 iPhone 和配对设备之间转发消息。";
 "A new Remodex icon and unified visual identity, plus an SF Pro Rounded font option." = "全新的 Remodex 图标和统一的界面风格，新增 SF Pro Rounded 字体选项。";
@@ -27,6 +28,15 @@
 "Add connection" = "添加连接";
 "Add Local Folder" = "添加本地文件夹";
 "Add" = "添加";
+"Agent sessions" = "子会话";
+"Agents working" = "智能体正在工作";
+"Agents" = "智能体";
+"%lld agents" = "%lld 个智能体";
+"Completed" = "已完成";
+"Failed" = "失败";
+"Ready" = "待开始";
+"Stopped" = "已停止";
+"Status unavailable" = "状态未知";
 "Advanced Configuration" = "高级配置";
 "After pairing, every message is wrapped in encrypted envelopes:" = "配对后，每条消息都会加密传输：";
 "All active chats in this project will be archived." = "此项目中所有未归档的会话都将被归档。";
@@ -104,6 +114,9 @@
 "Checking usage or renewing uses the currently connected paired device." = "查询额度和续期通过当前连接的配对设备执行。";
 "Checking whether the reverse patch applies cleanly..." = "正在检查能否顺利应用反向补丁…";
 "Checking…" = "正在检查…";
+"Check for Bridge Updates" = "检查桥接更新";
+"Could not check GitHub for bridge updates. Tap Status to try again." = "无法从 GitHub 检查桥接更新。轻点「状态」重试。";
+"Update check failed" = "检查更新失败";
 "Choose any base branch, carry configured project files into new worktrees, and keep worktree chats grouped under their original project." = "可选任意基准分支，将配置好的项目文件带入新工作树，并将工作树会话归到原项目下。";
 "Choose English or Simplified Chinese in iOS Settings." = "在 iOS 设置中选择英语或简体中文。";
 "Choose model" = "选择模型";
@@ -175,6 +188,8 @@
 "Connections" = "连接";
 "Contains local files" = "含本地文件";
 "Context window" = "上下文窗口";
+"Used %@ / %@ tokens" = "已用 %1$@ / %2$@ Token";
+"0 used" = "已用 0";
 "Continue Codex and OpenCode chats from your iPhone." = "在 iPhone 上继续 Codex 和 OpenCode 会话。";
 "Continue in" = "继续于";
 "Continue on Desktop App" = "在桌面端继续";
@@ -219,7 +234,7 @@
 "Credential replacement requires a Codex process managed by this bridge." = "替换凭证需要使用由此桥接管理的 Codex 进程。";
 "Credential saved. Restarting and reconnecting…" = "凭证已保存，正在重启并重新连接…";
 "Credential saved. Waiting for the device to confirm the new account." = "凭证已保存，正在等待设备确认新账号。";
-"Credit balance" = "额度余额";
+"Credit balance" = "信用积分";
 "Current branch" = "当前分支";
 "Current Folder" = "当前文件夹";
 "Cyan" = "青色";
@@ -298,6 +313,7 @@
 "This file cannot be previewed as text. Download the original to Files." = "此文件无法作为文本预览，可将原文件下载到「文件」。";
 "The file is no longer available on the paired device." = "配对设备上的文件已不可用。";
 "Only files in the current workspace can be viewed." = "仅可查看当前工作区内的文件。";
+"Only files in the current workspace or linked in this chat can be opened." = "只能打开当前工作区内的文件，或本聊天中提及的文件。";
 "Reopen the chat to reload this image, then tap it again." = "请重新打开会话加载图片，再点按预览。";
 "This attachment needs a bridge update and a chat reload before it can be viewed." = "请更新此设备的桥接并重新打开会话，再预览这张图片。";
 "No preview data is available for this attachment." = "此附件没有可预览的图片数据。";
@@ -344,6 +360,7 @@
 "GPT transcribes the clip" = "GPT 转写录音";
 "GPT voice uses ChatGPT on your device" = "GPT 语音使用配对设备上的 ChatGPT";
 "Green" = "绿色";
+"Hand off to Desktop" = "转到桌面端";
 "Hand off to Local" = "转到本地工作区";
 "Hand off to Worktree" = "转到工作树";
 "Handles session discovery so your phone finds the device's live session" = "帮助 iPhone 找到配对设备当前的会话";
@@ -429,6 +446,7 @@
 "Managed Worktrees" = "受管理的工作树";
 "Matching Folders" = "匹配的文件夹";
 "Max" = "最高";
+"Ultra" = "超极限";
 "Medium" = "中";
 "Menu" = "菜单";
 "Message Bubble color" = "消息气泡颜色";
@@ -626,6 +644,7 @@
 "Renew Credential" = "续期凭证";
 "Reopens the last active Remodex thread in Codex." = "在 Codex 中重新打开 Remodex 上次使用的会话。";
 "Replace Goal" = "替换目标";
+"Replace Credential File" = "更新此账号凭证文件";
 "Replace the current goal?" = "替换当前目标？";
 "Replace this device’s Codex credential?" = "替换此设备的 Codex 凭证？";
 "Replay protection" = "重放保护";
@@ -663,6 +682,7 @@
 "Save Name" = "保存名称";
 "Save" = "保存";
 "Saved" = "已保存";
+"Saved credential updated. Apply it to a device when you want to switch accounts." = "已更新此账号在手机上保存的凭证；需要切换设备账号时，再应用到设备。";
 "Scan it once from this app. After the handshake:" = "用此 App 扫描一次二维码。握手完成后：";
 "Scan New QR Code" = "扫描新的二维码";
 "Scan QR Code" = "扫描二维码";
@@ -676,6 +696,7 @@
 "Searching folders..." = "正在搜索文件夹…";
 "Searching skills..." = "正在搜索技能…";
 "Select a Codex ChatGPT auth.json file." = "请选择 Codex 保存的 ChatGPT auth.json 文件。";
+"This file belongs to a different Codex account." = "此凭证文件属于另一个 Codex 账号。";
 "Select and copy terminal output, with refreshed native menus across Terminal, Settings, Git, and chat controls." = "可选取并复制终端输出。终端、设置、Git 和会话控件也更新了原生菜单。";
 "Select folder" = "选择文件夹";
 "Select model" = "选择模型";
@@ -726,7 +747,13 @@
 "Starts the bridge and prints a pairing QR for first-time setup." = "启动桥接服务并显示首次配对用的二维码。";
 "Status" = "状态";
 "Stay Here" = "留在此页";
-"Steer" = "调整当前任务";
+"Steer" = "引导";
+"Queue" = "排队";
+"Follow-up behavior" = "后续消息处理方式";
+"While Codex is running, queue a message for the next turn or steer the current run. Changes here apply to mobile sends immediately. An open Codex desktop app may need to restart to use them." = "Codex 运行时，选择「排队」会在下一轮发送，选择「引导」会将消息发给当前任务。在此更改会立即用于手机发送的消息。已打开的 Codex 桌面端可能需要重启才会采用新设置。";
+"Connect to a computer to change this setting." = "请连接电脑后更改此设置。";
+"Could not read follow-up behavior." = "无法读取后续消息处理方式。";
+"Could not apply follow-up behavior." = "未能应用后续消息处理方式。";
 "STEP %lld" = "第 %lld 步";
 "Still connecting…" = "仍在连接…";
 "Stop current run" = "停止当前运行";
@@ -735,9 +762,7 @@
 "Stored locally" = "存储在本地";
 "Subagent" = "子代理";
 "Subagents, skills and /commands" = "子代理、技能和 /命令";
-"Switch device?" = "切换设备？";
 "Switch to" = "切换到";
-"Switch" = "切换";
 "Switching device…" = "正在切换设备…";
 "Switching" = "正在切换";
 "Switching..." = "正在切换…";
@@ -795,6 +820,7 @@
 "This device already uses the selected account." = "此设备正在使用所选账号。";
 "This device is restarting to use the new Codex credential." = "此设备正在重启以使用新的 Codex 凭证。";
 "Switching Codex account…" = "正在切换 Codex 账号…";
+"Codex is signed out" = "Codex 未登录";
 "Codex account unverified" = "Codex 账号待确认";
 "Codex account: %@" = "Codex 账号：%@";
 "Last confirmed account: %@" = "上次确认的账号：%@";
@@ -817,7 +843,6 @@
 "This QR code was generated by a different Remodex npm version. Update the package on your computer to the latest release before scanning a new QR code." = "此二维码由不同版本的 Remodex npm 软件包生成。请在电脑上更新到最新版，再扫描新的二维码。";
 "This removes the saved copy from this iPhone. Devices keep their current login." = "将删除此 iPhone 上保存的副本，各设备当前的登录会保留。";
 "This response can be undone cleanly." = "可以安全撤销此回复的改动。";
-"This stops in-progress runs and reloads chats for the other device." = "这会停止正在运行的任务，并加载另一台设备上的会话。";
 "Thread actions" = "会话操作";
 "Thread" = "会话";
 "Token budget (optional)" = "Token 预算（可选）";
@@ -849,6 +874,10 @@
 "Updating settings…" = "正在更新设置…";
 "Upgrade to Pro" = "升级到 Pro";
 "Usage is unavailable right now." = "暂时无法获取用量。";
+"Query Usage via Bridge" = "通过桥接查询额度";
+"When on, the connected paired device receives the saved credential to check usage. When off, this iPhone checks usage directly." = "开启后，由当前连接的配对设备使用所选凭证查询额度。关闭后，由此 iPhone 直接查询。";
+"Connect to a paired device to check usage via its bridge." = "请先连接一台配对设备，再通过桥接查询额度。";
+"Update the paired device’s bridge to check saved account usage." = "请更新配对设备的桥接服务，再查询已保存账号的额度。";
 "Usage" = "用量";
 "Use Default" = "使用默认值";
 "Use Geist for regular text. Code stays monospaced." = "正文使用 Geist，代码使用等宽字体。";
@@ -863,6 +892,7 @@
 "Used for new chats. Git writer model applies to commit messages and PR drafts." = "适用于新会话。Git 文案模型用于生成提交说明和拉取请求草稿。";
 "Using task speed" = "使用任务的速度设置";
 "View Pro Benefits" = "查看 Pro 权益";
+"View" = "视图";
 "Voice mode" = "语音模式";
 "Voice transcription is faster and more reliable, with smoother recording animations." = "语音转写更快、更稳定，录音动画也更流畅。";
 "Voice" = "语音";
@@ -895,6 +925,19 @@
 "Download the bridge update package and script" = "下载桥接更新包和脚本";
 "The update script restarts the bridge. Reconnect when it finishes." = "更新脚本会重启桥接服务，完成后再连接。";
 "Bridge update scheduled. Reconnecting after restart..." = "已安排桥接更新，服务重启后将重新连接…";
+"Bridge and Relay" = "桥接与中继";
+"Relay Version" = "中继版本";
+"Relay Running Version" = "中继运行版本";
+"Local Relay Installed Version" = "本机中继已安装版本";
+"Relay Latest Version" = "中继最新版本";
+"Relay version unavailable" = "未获取到中继版本";
+"The device did not respond. You can choose another device." = "设备未响应，可以选择其他已配对设备。";
+"The connected Relay did not report its running version." = "当前连接的中继未报告运行版本。";
+"Update Relay on the device that hosts it." = "请在运行中继的设备上更新中继。";
+"Reinstall Local Bridge and Relay" = "重新安装本机桥接和中继";
+"Check for Bridge and Relay Updates" = "检查桥接与中继更新";
+"Update Local Bridge and Relay" = "更新本机桥接与中继";
+"Bridge and Relay update scheduled. Reconnecting after restart..." = "已安排桥接与中继更新，服务重启后将重新连接…";
 "This bridge is newer than the latest GitHub release." = "本机桥接版本高于 GitHub 最新发布版。";
 "A newer Remodex update is available on your device" = "电脑上的 Remodex 桥接有更新";
 "Update Remodex on your device to reconnect" = "更新电脑上的 Remodex 桥接后重新连接";
@@ -931,7 +974,8 @@
 "This iPhone is no longer trusted by the paired device. Scan a new QR code to reconnect." = "配对设备已不再信任此 iPhone。请扫描设备当前的二维码重新连接。";
 "The relay could not verify this iPhone’s pairing signature. Try reconnecting, or scan the device’s current QR code." = "中继无法验证此 iPhone 的配对签名。请重连，或扫描设备当前的二维码。";
 "The saved iPhone pairing is temporarily unavailable. Unlock the iPhone and reconnect." = "暂时无法读取此 iPhone 的配对信息。请解锁 iPhone 后重连。";
-"This device is paired with a different phone. Scan its current QR code to pair this iPhone." = "设备已与另一部手机配对。请扫描设备当前的二维码来配对此 iPhone。";
+"This device is paired with another phone. Run `remodex reset-pairing` on the device before scanning a new QR code." = "设备已与另一部手机配对。请先在该设备上运行 `remodex reset-pairing`，再扫描新的二维码。";
+"Trying to reach your paired device. Remodex will keep retrying." = "正在尝试连接已配对的设备，Remodex 会继续重试。";
 "The saved relay pairing is incomplete. Scan a fresh QR code to reconnect." = "保存的中继配对信息不完整。请扫描当前二维码重新连接。";
 "The initial pairing metadata is missing the device identity key. Scan a new QR code to reconnect." = "初次配对信息缺少设备身份密钥。请扫描当前二维码重新连接。";
 "This bridge is using a different secure transport version. Update the Remodex package on your device and try again." = "桥接使用了不同的安全协议版本。请更新配对设备上的 Remodex 后重试。";
@@ -973,6 +1017,7 @@
 "Switch cancelled. Choose a device to reconnect." = "已取消切换。请选择要重新连接的设备。";
 "A newer Remodex connection replaced this socket. Tap Reconnect to try again." = "新的 Remodex 连接已接管此会话。请点按「重新连接」重试。";
 "Connection was interrupted. Tap Reconnect to try again." = "连接已中断。请点按「重新连接」重试。";
+"Secure connection established. The paired device did not respond to Codex initialization." = "已建立加密连接，设备上的 Codex 未响应初始化请求。";
 "Connection timed out. Check server/network." = "连接超时，请检查桥接服务和网络。";
 "Invalid server URL: %@" = "服务器地址无效：%@";
 "Unable to encode JSON-RPC payload" = "无法编码 JSON-RPC 消息";
@@ -982,6 +1027,13 @@
 "1 previous message" = "1 条之前的消息";
 "%lld previous messages" = "%lld 条之前的消息";
 "Image unavailable" = "图片不可用";
+"Image inspected" = "已查看图片";
+"View visualization" = "查看可视化预览";
+"Static visualization preview" = "静态可视化预览";
+"Visualization unavailable" = "可视化不可用";
+"This visualization is unavailable. Open the conversation in Codex on the paired host." = "这份可视化暂不可用。可以在已配对电脑的 Codex 中打开这段会话。";
+"Update the Remodex bridge on the paired host to preview visualizations." = "更新已配对电脑上的 Remodex Bridge 后，即可预览可视化。";
+"This visualization is too large to preview on the phone. Open it in Codex on the paired host." = "这份可视化太大，无法在手机上预览。可以在已配对电脑的 Codex 中打开。";
 "After the app finishes updating on your iPhone, reconnect to the device bridge." = "iPhone 上的 App 更新完成后，请重新连接设备桥接。";
 "Show %lld more" = "再显示 %lld 项";
 "Show %lld more file changes" = "再显示 %lld 项文件变更";
@@ -1010,3 +1062,93 @@
 "A+ %@ pt" = "增大字号（%@ 点）";
 "A- %@ pt" = "减小字号（%@ 点）";
 "Recommended private-key format: OpenSSH Ed25519 with a passphrase, created by ssh-keygen above. Remodex also accepts encrypted PKCS#8 and encrypted legacy PEM keys; unencrypted keys work only if you explicitly enable that option on the profile. In Remodex, use the Windows username, PC IPv4 address, port 22, and the matching private key. Administrator accounts use C:\\ProgramData\\ssh\\administrators_authorized_keys instead." = "推荐使用上方 ssh-keygen 生成的带密码的 OpenSSH Ed25519 私钥。Remodex 也支持加密的 PKCS#8 和旧版 PEM 私钥。使用未加密的私钥需要在连接配置中明确开启对应选项。在 Remodex 中填写 Windows 用户名、电脑的 IPv4 地址、端口 22 和对应的私钥。管理员账号使用 C:\\ProgramData\\ssh\\administrators_authorized_keys。";
+"Active device" = "当前设备";
+"Devices" = "设备";
+"Appearance & Language" = "外观与语言";
+"Notifications & Voice" = "通知与语音";
+"Devices & Bridge" = "设备与桥接";
+"Accounts & Usage" = "账号与额度";
+"Chats & Models" = "会话与模型";
+"Search Settings" = "搜索设置";
+"No Matching Settings" = "找不到匹配的设置";
+"Font size, chat layout, and bubble color" = "字号、会话布局和气泡颜色";
+"Notification permissions and transcription" = "通知权限和语音转写";
+"Default model, chat history, and archives" = "默认模型、历史消息和归档";
+"Bridge update available" = "桥接有更新";
+"Connect to a device to see remaining usage." = "连接设备后查看剩余额度。";
+"Remaining Usage" = "剩余额度";
+"Remaining usage %@" = "剩余 %@";
+"Bridge Version" = "桥接版本";
+"Bridge Installed Version" = "桥接已安装版本";
+"Bridge Latest Version" = "桥接最新版本";
+"Voice Transcription" = "语音转写";
+"Subscription" = "订阅";
+"App Version" = "App 版本";
+
+"Code Review" = "代码审查";
+"Compact" = "压缩上下文";
+"Feedback" = "反馈";
+"Fork" = "派生会话";
+"Subagents" = "子智能体";
+"Run the reviewer on your local changes" = "审查本地代码改动";
+"Summarize older context to keep this thread lean" = "将较早的对话压缩为摘要";
+"Share feedback on Remodex with the developer" = "向开发者反馈使用体验";
+"Fork this thread into local or a new worktree" = "在本地或新工作树中继续此对话";
+"Set a persistent goal Codex keeps working toward" = "设置 Codex 持续执行的目标";
+"Show context usage and rate limits" = "查看上下文用量和额度";
+"Insert a canned prompt that asks Codex to delegate work" = "插入让 Codex 分派任务的提示词";
+"Choose what the reviewer should compare." = "选择要比较的改动";
+"Close code review options" = "关闭审查选项";
+"Review everything currently modified in the repo" = "审查仓库中所有未提交的改动";
+"Close fork options" = "关闭派生选项";
+"Fork this thread into local or a new worktree." = "在本地或新工作树中继续此对话";
+"Fork this thread into a new local thread." = "从此对话创建新的本地会话";
+"Fork this thread into a new worktree." = "在新工作树中继续此对话";
+"Fork this thread." = "从此对话创建新会话";
+"Fork into local" = "派生到本地";
+"Fork into new worktree" = "派生到新工作树";
+"Continue in a new local thread" = "在新的本地会话中继续";
+"Continue in a new worktree" = "在新工作树中继续";
+"Uncommitted changes" = "未提交的改动";
+"Diff against %@" = "与 %@ 比较";
+"Loading base branches..." = "正在加载基准分支…";
+"Pick a base branch first" = "请先选择基准分支";
+"Wait for the current response to finish first" = "请等待当前回复完成";
+"Clear draft text, files, skills, and images first" = "请先清空草稿和附件并移除已选技能";
+"This chat is open for writing on the computer. Finish the current run and close the desktop app before retrying here." = "电脑端正在占用此会话。请等待任务结束并退出桌面 App，再从手机重试。";
+"Unable to confirm which device can send to this chat. Your message was not sent." = "暂时无法确认哪个设备可以写入此会话。消息未发送。";
+
+"The computer currently has this chat open for writing." = "电脑正在写入此会话。";
+"The bridge could not reach the device writing to this chat." = "桥接服务暂时无法联系正在写入此会话的设备。";
+"Could not apply task settings: %@" = "会话设置未生效：%@";
+"Compaction failed: %@" = "压缩上下文失败：%@";
+
+"Use this suggestion as a draft" = "将这条后续提问建议填入输入框";
+
+"Could not identify the original question. Reopen the chat and try again." = "无法识别原问题，请重新打开此会话后再回答。";
+
+"Upload files" = "上传文件";
+
+"Uploading file" = "正在上传文件";
+
+"Select a regular file." = "请选择文件。";
+
+"Update Bridge to upload files." = "请将这台设备的 Bridge 更新到 4.0.15 或更高版本后再上传文件。";
+
+"Select the files again for this device." = "这些文件已上传到另一台设备。请切回该设备，或移除附件后重新选择。";
+"Edit message" = "编辑消息";
+"Enter a message" = "请输入消息";
+"The original image is unavailable." = "无法读取原消息中的图片。";
+"Your 5 free messages are over. Unlock Remodex Pro to keep chatting." = "免费消息已用完。解锁 Remodex Pro 即可继续对话。";
+"This chat is owned by Codex Desktop. Edit it there or connect to its shared app-server." = "此对话由 Codex 桌面端管理。请在桌面端编辑，或连接其共享的 app-server。";
+"Codex did not confirm the history edit." = "Codex 未确认本次历史消息修改。";
+"Codex could not locate the original turn for this message." = "Codex 无法定位这条消息所属的原始轮次。";
+"Sending replaces this message and the conversation after it." = "发送后将替换这条消息及其后续对话。";
+"The device did not confirm the update. Check its installed version after reconnecting." = "设备未确认更新，请在重新连接后查看已安装的版本。";
+"The device could not download the release from GitHub. Its services are still running." = "设备从 GitHub 下载更新失败，当前服务仍在运行。";
+"Verified installed bridge: %@." = "已核对安装版本：桥接 %@。";
+"A bridge update is already in progress." = "桥接正在更新。";
+"Updating the Linux bridge and relay together requires bridge 4.0.18 or later." = "同时更新 Linux 桥接和中继需要桥接 4.0.18 或更高版本。";
+"Updating the Linux bridge first. After it reconnects, Remodex will check its version and update the relay." = "正在先更新 Linux 桥接。重新连接后，Remodex 会核对版本并更新中继。";
+"Could not verify the updated Linux bridge. The relay update was not started." = "未能确认 Linux 桥接已更新，中继更新尚未开始。";
+"Verified installed versions: bridge %@, relay %@." = "已核对安装版本：桥接 %@，中继 %@。";

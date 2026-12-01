@@ -31,6 +31,7 @@ nonisolated struct CodexMessage: Equatable {
     var lastErrorMessage: String?
     var sends = 0
     var starts = 0
+    var sentText: String?
     var resolve: () async throws -> String? = { "turn_1" }
     var onSend: () async throws -> Void = {}
     var beforeDispatch: () throws -> Void = {}
@@ -56,6 +57,7 @@ nonisolated struct CodexMessage: Equatable {
         precondition(params?.objectValue?["clientUserMessageId"]?.stringValue != nil)
         try beforeDispatch()
         onDispatch?()
+        sentText = params?.objectValue?["input"]?.arrayValue?.first?.objectValue?["text"]?.stringValue
         sends += 1
         try await onSend()
         return RPCMessage(id: nil, result: .object([:]))
@@ -66,6 +68,7 @@ nonisolated struct CodexMessage: Equatable {
         precondition(findMessageIndex(threadId: threadId, messageId: preAppendedUserMessageID) != nil)
         try beforeDispatch()
         onTurnStartDispatch?()
+        sentText = userInput
         starts += 1
         try await onSend()
     }
@@ -93,6 +96,42 @@ nonisolated struct CodexMessage: Equatable {
         }
         func submit(_ service: CodexService) async {
             await service.submitAsyncUserInput(threadId: "thread", messageID: "question", answers: [" Yes "])
+        }
+
+        // Desktop indexes answers by the original item id and the question's array offset.
+        for active in [true, false] {
+            let service = makeService()
+            service.active = active
+            let id = "call/test"
+            let titles = ["现在继续吗？", "备注"]
+            let answers = ["继续", "包含引号 \" 和换行\n第二行"]
+            service.messagesByThread["thread"]![0].itemId = id
+            service.messagesByThread["thread"]![0].asyncUserInput = .init(
+                questions: titles.map { .init(title: $0, options: nil) }
+            )
+            await service.submitAsyncUserInput(threadId: "thread", messageID: "question", answers: answers)
+            let sent = service.sentText ?? ""
+            let open = "<send_user_message_question_reply>\n", close = "\n</send_user_message_question_reply>"
+            precondition(sent.hasPrefix(open) && sent.hasSuffix(close), "Desktop cannot resolve an untagged reply")
+            let json = Data(sent.dropFirst(open.count).dropLast(close.count).utf8)
+            let entries = try! JSONDecoder().decode([[String: String]].self, from: json)
+            precondition(entries.count == 2)
+            for (index, entry) in entries.enumerated() {
+                precondition(entry["questionItemId"] == "[\"request_user_input_async\",\"call/test\",\(index)]")
+                precondition(entry["question"] == titles[index] && entry["answer"] == answers[index])
+            }
+            let nativeEcho = CodexAsyncUserInputProjection.nativeReply(from: sent)!
+            let localRows = service.messagesByThread["thread"]!
+            precondition(nativeEcho.localResponseID(in: localRows) == localRows.last!.id)
+            var differentQuestion = localRows
+            differentQuestion[0].itemId = "other-item"
+            precondition(nativeEcho.localResponseID(in: differentQuestion) == nil)
+            var canonical = [service.messagesByThread["thread"]![0],
+                             CodexMessage(id: "echo", threadId: "thread", role: .user, text: sent)]
+            canonical[0].asyncUserInput = .init(questions: titles.map { .init(title: $0, options: nil) })
+            CodexAsyncUserInputProjection.reconcile(&canonical)
+            precondition(canonical[0].asyncUserInput?.answers == answers)
+            precondition(canonical[1].text == service.messagesByThread["thread"]!.last?.text)
         }
 
         for disconnected in [true, false] {

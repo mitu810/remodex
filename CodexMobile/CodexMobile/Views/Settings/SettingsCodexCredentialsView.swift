@@ -11,7 +11,15 @@ struct SettingsCodexCredentialsView: View {
     @State private var notice: String?
 
     var body: some View {
+        @Bindable var codex = codex
         List {
+            Section {
+                Toggle("Query Usage via Bridge", isOn: $codex.usesBridgeForSavedCredentialUsage)
+                    .disabled(codex.checkingSavedCredentialID != nil || codex.isApplyingVaultCredential)
+            } footer: {
+                Text("When on, the connected paired device receives the saved credential to check usage. When off, this iPhone checks usage directly.")
+            }
+
             Section {
                 if profiles.isEmpty {
                     Text("No saved Codex accounts")
@@ -67,6 +75,7 @@ struct SettingsCodexCredentialsView: View {
                     try CodexCredentialVault.mergeImported(profile, into: &profiles)
                 }
             }
+            codex.savedCredentialVaultRevision &+= 1
             let failed = urls.count - imported.count
             notice = failed == 0 ? nil : String(localized: "Could not import \(failed) selected files.")
         } catch {
@@ -83,6 +92,7 @@ private struct CodexCredentialDetailView: View {
     let connectDevice: ((String) async throws -> Void)?
 
     @State private var editedName = ""
+    @State private var isReplacingCredential = false
     @State private var isConfirmingDeletion = false
     @State private var notice: String?
     @State private var usageError: String?
@@ -116,6 +126,13 @@ private struct CodexCredentialDetailView: View {
                         .textInputAutocapitalization(.sentences)
                     SettingsButton(String(localized: "Save Name")) { saveName() }
                         .disabled(isChecking || editedName == profile.name)
+                    SettingsButton(String(localized: "Replace Credential File")) {
+                        isReplacingCredential = true
+                    }
+                    .disabled(isChecking || codex.isApplyingVaultCredential)
+                    if let notice {
+                        SettingsInlineMessage(text: notice)
+                    }
                 }
 
                 SettingsCard(
@@ -159,9 +176,6 @@ private struct CodexCredentialDetailView: View {
                         CodexCredentialDevicePicker(profile: profile, connectDevice: connectDevice)
                     }
                     .disabled(isChecking || connectDevice == nil)
-                    if let notice {
-                        SettingsInlineMessage(text: notice)
-                    }
                 }
 
                 Section {
@@ -175,6 +189,9 @@ private struct CodexCredentialDetailView: View {
         .font(AppFont.body())
         .navigationTitle(profile?.title ?? String(localized: "Codex Accounts"))
         .onAppear { editedName = profile?.name ?? "" }
+        .fileImporter(isPresented: $isReplacingCredential, allowedContentTypes: [.json]) { result in
+            replaceCredential(result)
+        }
         .task(id: id) {
             guard Date().timeIntervalSince(profile?.usageSnapshot?.updatedAt ?? .distantPast) >= 300 else { return }
             if let pending = codex.savedCredentialCheckTask { _ = try? await pending.value }
@@ -195,6 +212,7 @@ private struct CodexCredentialDetailView: View {
                 guard let index = profiles.firstIndex(where: { $0.id == id }) else { return }
                 profiles[index].name = String(editedName.trimmingCharacters(in: .whitespacesAndNewlines).prefix(80))
             }
+            codex.savedCredentialVaultRevision &+= 1
             editedName = profile?.name ?? ""
             notice = nil
         } catch {
@@ -202,9 +220,28 @@ private struct CodexCredentialDetailView: View {
         }
     }
 
+    private func replaceCredential(_ result: Result<URL, Error>) {
+        switch result {
+        case .failure(let error):
+            notice = error.localizedDescription
+        case .success(let url):
+            do {
+                let imported = try CodexCredentialVault.readImport(url)
+                profiles = try CodexCredentialVault.replaceSaved(id: id, with: imported)
+                codex.savedCredentialRenewalFailures.removeValue(forKey: id)
+                codex.savedCredentialVaultRevision &+= 1
+                usageError = nil
+                notice = String(localized: "Saved credential updated. Apply it to a device when you want to switch accounts.")
+            } catch {
+                notice = CodexCredentialVault.displayMessage(for: error)
+            }
+        }
+    }
+
     private func deleteCredential() {
         do {
             profiles = try CodexCredentialVault.update { $0.removeAll { $0.id == id } }
+            codex.savedCredentialVaultRevision &+= 1
             dismiss()
         } catch {
             notice = String(localized: "Could not save the credentials in Keychain.")
@@ -257,10 +294,9 @@ private struct CodexCredentialDevicePicker: View {
         }
         .font(AppFont.body())
         .navigationTitle("Apply to Device")
-        .confirmationDialog(
+        .alert(
             "Replace this device’s Codex credential?",
             isPresented: $isConfirming,
-            titleVisibility: .visible,
             presenting: selected
         ) { device in
             Button("Apply Credential") { apply(to: device) }

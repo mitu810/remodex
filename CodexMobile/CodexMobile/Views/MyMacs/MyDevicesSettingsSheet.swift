@@ -4,7 +4,7 @@
 //          2) All paired devices with visibility toggles
 //          3) Add connection
 // Layer: View
-// Exports: MyDevicesSettingsSheet, DeviceSwitchingOverlayView
+// Exports: MyDevicesSettingsSheet
 // Depends on: SwiftUI, UIKit, CodexService, MyDevicesPresentation, RemodexIcon, UIKitMenuButton
 
 import SwiftUI
@@ -14,22 +14,22 @@ struct MyDevicesSettingsSheet: View {
     @Environment(CodexService.self) private var codex
     @Environment(\.dismiss) private var dismiss
 
-    let isSwitchingMac: Bool
-    let switchingDeviceId: String?
-    let switchNotice: String?
+    let viewModel: ContentViewModel
     let onSelectDevice: (String) -> Void
+    let onReconnect: () -> Void
     let onForgetDevice: (String) -> Void
     let onAddConnection: () -> Void
     let onPairWithCode: () -> Void
     let onCancelSwitch: () -> Void
 
     @State private var pendingForgetDeviceId: String?
-    @State private var pendingSwitchDeviceId: String?
     @State private var visibilityPreferenceRevision = 0
+
+    private var isSwitchingMac: Bool { viewModel.isSwitchingMac }
 
     private var devices: [MyDeviceRowModel] {
         _ = visibilityPreferenceRevision
-        return MyDevicesPresentation.rowModels(from: codex, switchingDeviceId: switchingDeviceId)
+        return MyDevicesPresentation.rowModels(from: codex, switchingDeviceId: viewModel.switchingMacDeviceId)
     }
 
     private var pickerDevices: [MyDeviceRowModel] {
@@ -47,7 +47,16 @@ struct MyDevicesSettingsSheet: View {
     var body: some View {
         NavigationStack {
             List {
-                if let switchNotice, !switchNotice.isEmpty {
+                if isSwitchingMac {
+                    HStack(spacing: 12) {
+                        ProgressView()
+                        Text("Switching device…")
+                        Spacer()
+                        Button("Cancel", action: onCancelSwitch)
+                            .buttonStyle(.borderless)
+                    }
+                }
+                if let switchNotice = viewModel.macSwitchNotice, !switchNotice.isEmpty {
                     Section {
                         Text(switchNotice)
                             .font(AppFont.caption())
@@ -60,6 +69,13 @@ struct MyDevicesSettingsSheet: View {
                         activeDeviceRow(currentDevice)
                     } header: {
                         sectionHeader("Active device")
+                    }
+                }
+
+                if !codex.isSessionReady, codex.hasReconnectCandidate, codex.secureConnectionState != .rePairRequired {
+                    Section {
+                        Button("Reconnect", systemImage: "arrow.clockwise", action: onReconnect)
+                            .disabled(isSwitchingMac && viewModel.switchingMacDeviceId != codex.normalizedCurrentTrustedMacDeviceId)
                     }
                 }
 
@@ -93,24 +109,9 @@ struct MyDevicesSettingsSheet: View {
                         .tint(.secondary)
                 }
             }
-            .overlay {
-                if isSwitchingMac {
-                    switchingOverlay
-                }
-            }
         }
         .task {
-            if codex.isConnected { await codex.refreshGPTAccountState() }
-        }
-        .confirmationDialog(
-            "Switch device?",
-            isPresented: pendingSwitchDialogBinding,
-            titleVisibility: .visible
-        ) {
-            Button("Switch", role: .destructive, action: confirmPendingSwitch)
-            Button("Cancel", role: .cancel, action: cancelPendingSwitch)
-        } message: {
-            Text("This stops in-progress runs and reloads chats for the other device.")
+            if codex.isSessionReady { await codex.refreshGPTAccountState() }
         }
         .alert(
             "Forget this device?",
@@ -155,7 +156,6 @@ struct MyDevicesSettingsSheet: View {
             },
             menu: { buildActiveDeviceSwitchMenu() }
         )
-        .disabled(isSwitchingMac)
         .accessibilityLabel("Active device, \(device.compactDisplayName)")
         .accessibilityHint("Opens device switcher")
     }
@@ -167,11 +167,9 @@ struct MyDevicesSettingsSheet: View {
                     title: candidate.compactDisplayName,
                     subtitle: candidate.menuSubtitle.isEmpty ? nil : candidate.menuSubtitle,
                     image: RemodexIcon.menuUIImage(systemName: MyDevicesPresentation.macIconSystemName),
-                    attributes: (candidate.isCurrent || candidate.isSwitching || isSwitchingMac) ? [.disabled] : [],
+                    attributes: canChooseDevice(candidate) ? [] : [.disabled],
                     state: candidate.isCurrent ? .on : .off
                 ) { _ in
-                    guard !candidate.isCurrent else { return }
-                    HapticFeedback.shared.triggerImpactFeedback(style: .light)
                     handleChooseDevice(candidate)
                 }
             }
@@ -191,45 +189,47 @@ struct MyDevicesSettingsSheet: View {
         // Swipe must sit on the row container, not on Toggle — attaching it to
         // Toggle causes the blank white destructive tile in inset-grouped lists.
         HStack(spacing: 12) {
-            deviceAvatar(for: device, diameter: 36)
+            Button {
+                handleChooseDevice(device)
+            } label: {
+                HStack(spacing: 12) {
+                    deviceAvatar(for: device, diameter: 36)
 
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 6) {
-                    Text(device.compactDisplayName)
-                        .font(AppFont.body())
-                        .foregroundStyle(.primary)
-                        .lineLimit(1)
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: 6) {
+                            Text(device.compactDisplayName)
+                                .font(AppFont.body())
+                                .foregroundStyle(.primary)
+                                .lineLimit(1)
 
-                    if device.isCurrent {
-                        Text("Active")
-                            .font(AppFont.caption2(weight: .semibold))
+                            if device.isCurrent {
+                                Text("Active")
+                                    .font(AppFont.caption2(weight: .semibold))
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+
+                        Text(device.menuSubtitle)
+                            .font(AppFont.caption())
                             .foregroundStyle(.secondary)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(
-                                Capsule(style: .continuous)
-                                    .fill(Color.primary.opacity(0.08))
-                            )
+                            .lineLimit(1)
+                        credentialLine(for: device)
                     }
+                    Spacer(minLength: 0)
                 }
-
-                Text(device.menuSubtitle)
-                    .font(AppFont.caption())
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                credentialLine(for: device)
+                .contentShape(Rectangle())
             }
-
-            Spacer(minLength: 8)
+            .buttonStyle(.plain)
+            .disabled(!canChooseDevice(device))
 
             if !device.isCurrent {
                 Toggle("", isOn: visibilityBinding(for: device))
                     .labelsHidden()
                     .tint(.green)
+                    .disabled(isSwitchingMac)
             }
         }
         .padding(.vertical, 2)
-        .disabled(isSwitchingMac)
         .swipeActions(edge: .trailing, allowsFullSwipe: false) {
             Button {
                 handleScanQRCode()
@@ -279,7 +279,7 @@ struct MyDevicesSettingsSheet: View {
 
     // MARK: - Shared UI
 
-    private func sectionHeader(_ title: String) -> some View {
+    private func sectionHeader(_ title: LocalizedStringKey) -> some View {
         Text(title)
             .font(AppFont.caption())
             .foregroundStyle(.secondary)
@@ -362,18 +362,6 @@ struct MyDevicesSettingsSheet: View {
         )
     }
 
-    private var switchingOverlay: some View {
-        DeviceSwitchingOverlayView(
-            title: String(localized: "Switching device…"),
-            primaryStatus: nil,
-            secondaryStatus: nil,
-            deviceName: devices.first(where: \.isSwitching)?.compactDisplayName,
-            cancelTitle: String(localized: "Cancel"),
-            isCancelDisabled: false,
-            onCancel: onCancelSwitch
-        )
-    }
-
     // MARK: - Bindings & actions
 
     private var pendingForgetAlertBinding: Binding<Bool> {
@@ -381,15 +369,6 @@ struct MyDevicesSettingsSheet: View {
             get: { pendingForgetDeviceId != nil },
             set: { isPresented in
                 if !isPresented { pendingForgetDeviceId = nil }
-            }
-        )
-    }
-
-    private var pendingSwitchDialogBinding: Binding<Bool> {
-        Binding(
-            get: { pendingSwitchDeviceId != nil },
-            set: { isPresented in
-                if !isPresented { pendingSwitchDeviceId = nil }
             }
         )
     }
@@ -421,33 +400,14 @@ struct MyDevicesSettingsSheet: View {
         visibilityPreferenceRevision += 1
     }
 
-    private var requiresSwitchConfirmation: Bool {
-        !codex.runningThreadIDs.isEmpty
-            || !codex.protectedRunningFallbackThreadIDs.isEmpty
-            || !codex.activeTurnIdByThread.isEmpty
-    }
-
     private func handleChooseDevice(_ device: MyDeviceRowModel) {
-        guard !device.isCurrent, !isSwitchingMac else { return }
-
-        if requiresSwitchConfirmation {
-            pendingSwitchDeviceId = device.deviceId
-            return
-        }
-
+        guard canChooseDevice(device) else { return }
         HapticFeedback.shared.triggerImpactFeedback(style: .light)
         onSelectDevice(device.deviceId)
     }
 
-    private func confirmPendingSwitch() {
-        if let pendingSwitchDeviceId {
-            onSelectDevice(pendingSwitchDeviceId)
-        }
-        pendingSwitchDeviceId = nil
-    }
-
-    private func cancelPendingSwitch() {
-        pendingSwitchDeviceId = nil
+    private func canChooseDevice(_ device: MyDeviceRowModel) -> Bool {
+        !device.isSwitching && (!device.isCurrent || !device.isConnected || isSwitchingMac)
     }
 
     private func confirmPendingForget() {
@@ -460,64 +420,5 @@ struct MyDevicesSettingsSheet: View {
 
     private func cancelPendingForget() {
         pendingForgetDeviceId = nil
-    }
-}
-
-struct DeviceSwitchingOverlayView: View {
-    let title: String
-    let primaryStatus: String?
-    let secondaryStatus: String?
-    let deviceName: String?
-    let cancelTitle: String
-    let isCancelDisabled: Bool
-    let onCancel: () -> Void
-
-    var body: some View {
-        ZStack {
-            Color.black.opacity(0.12)
-                .ignoresSafeArea()
-
-            VStack(spacing: 10) {
-                ProgressView()
-
-                Text(title)
-                    .font(AppFont.subheadline(weight: .semibold))
-                    .foregroundStyle(.primary)
-                    .multilineTextAlignment(.center)
-
-                if let primaryStatus {
-                    Text(primaryStatus)
-                        .font(AppFont.caption(weight: .medium))
-                        .foregroundStyle(.secondary)
-                        .multilineTextAlignment(.center)
-                }
-
-                if let secondaryStatus {
-                    Text(secondaryStatus)
-                        .font(AppFont.caption())
-                        .foregroundStyle(.secondary)
-                        .multilineTextAlignment(.center)
-                }
-
-                if let deviceName {
-                    Text(deviceName)
-                        .font(AppFont.caption())
-                        .foregroundStyle(.secondary)
-                        .multilineTextAlignment(.center)
-                        .lineLimit(2)
-                }
-
-                Button(cancelTitle, action: onCancel)
-                    .font(AppFont.body(weight: .medium))
-                    .foregroundStyle(.secondary)
-                    .disabled(isCancelDisabled)
-            }
-            .padding(.horizontal, 24)
-            .padding(.vertical, 20)
-            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-            .padding(.horizontal, 48)
-        }
-        .transition(.opacity)
-        .zIndex(20)
     }
 }

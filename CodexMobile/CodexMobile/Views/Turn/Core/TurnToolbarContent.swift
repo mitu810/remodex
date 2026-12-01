@@ -156,7 +156,7 @@ struct TurnToolbarContent: ToolbarContent {
         var actions: [TurnThreadActionMenuItem] = []
         if onTapMacHandoff != nil {
             actions.append(TurnThreadActionMenuItem(
-                title: "Hand off to Desktop",
+                title: String(localized: "Hand off to Desktop"),
                 icon: .system("arrow.left.arrow.right"),
                 isEnabled: canTapMacHandoff
             ) {
@@ -167,7 +167,7 @@ struct TurnToolbarContent: ToolbarContent {
         if onTapWorktreeHandoff != nil {
             actions.append(
                 TurnThreadActionMenuItem(
-                    title: isCreatingGitWorktree ? "Preparing worktree..." : worktreeHandoffTitle,
+                    title: isCreatingGitWorktree ? String(localized: "Preparing worktree...") : worktreeHandoffTitle,
                     icon: .worktree,
                     isEnabled: canTapWorktreeHandoff
                 ) {
@@ -178,14 +178,14 @@ struct TurnToolbarContent: ToolbarContent {
 
         actions.append(contentsOf: [
             TurnThreadActionMenuItem(
-                title: "New chat",
+                title: String(localized: "New chat"),
                 icon: .system("square.and.pencil"),
                 isEnabled: canTapNewChat
             ) {
                 onTapNewChat?()
             },
             TurnThreadActionMenuItem(
-                title: "Open Terminal Here",
+                title: String(localized: "Open Terminal Here"),
                 icon: .system("terminal"),
                 isEnabled: canTapTerminal
             ) {
@@ -363,7 +363,7 @@ private struct UIKitThreadActionsToolbarButton: UIViewRepresentable {
         let button = UIButton(configuration: config)
         button.showsMenuAsPrimaryAction = true
         button.tintColor = .label
-        button.accessibilityLabel = "Thread actions"
+        button.accessibilityLabel = String(localized: "Thread actions")
         button.setContentHuggingPriority(.required, for: .horizontal)
         button.setContentHuggingPriority(.required, for: .vertical)
         button.setContentCompressionResistancePriority(.required, for: .horizontal)
@@ -383,7 +383,7 @@ private struct UIKitThreadActionsToolbarButton: UIViewRepresentable {
         config.image = triggerImage.withRenderingMode(.alwaysTemplate)
         button.configuration = config
         button.isEnabled = isEnabled
-        button.accessibilityLabel = "Thread actions"
+        button.accessibilityLabel = String(localized: "Thread actions")
         context.coordinator.actions = actions
     }
 

@@ -574,6 +574,36 @@ final class CodexServiceImmediateSyncTests: XCTestCase {
         XCTAssertFalse(source.contains { $0.turnId == "older-turn" })
     }
 
+    func testShortActiveTurnDoesNotReplaceTheHistoryWindow() {
+        let service = makeService()
+        let threadID = "thread-active-short-window"
+        let limit = TurnTimelineProjectionPolicy.initialMessageLimit
+        let olderMessages = (0...limit).map { index in
+            makeMessage(
+                id: "older-\(index)", threadID: threadID, role: .assistant,
+                text: "Older response \(index)", turnID: "older-turn", orderIndex: index
+            )
+        }
+        let turnID = "active-turn"
+        let prompt = makeMessage(
+            id: "active-prompt", threadID: threadID, role: .user,
+            text: "New question", turnID: turnID, orderIndex: limit + 1
+        )
+        let messages = olderMessages + [prompt]
+        let idleSource = service.snapshotProjectionSourceMessages(
+            threadId: threadID, from: messages, usesPaginatedHistory: true
+        )
+
+        service.runningThreadIDs.insert(threadID)
+        service.activeTurnIdByThread[threadID] = turnID
+        let activeSource = service.snapshotProjectionSourceMessages(
+            threadId: threadID, from: messages, usesPaginatedHistory: true
+        )
+
+        XCTAssertEqual(activeSource.map(\.id), idleSource.map(\.id))
+        XCTAssertEqual(activeSource.last?.id, prompt.id)
+    }
+
     private func makeService() -> CodexService {
         let suiteName = "CodexServiceImmediateSyncTests.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suiteName) ?? .standard

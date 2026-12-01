@@ -54,13 +54,20 @@ enum MyDevicesPresentation {
         }
     }
 
+    private static func savedCredentials(from codex: CodexService) -> [SavedCodexCredential]? {
+        _ = codex.savedCredentialVaultRevision
+        return try? CodexCredentialVault.load()
+    }
+
+    static func currentCredentialLabel(from codex: CodexService) -> String? {
+        guard codex.isConnected, let deviceID = codex.secureSession?.macDeviceId else { return nil }
+        return credentialLabel(for: deviceID, codex: codex, profiles: savedCredentials(from: codex), nameOnly: true)
+    }
+
     static func rowModels(from codex: CodexService, switchingDeviceId: String?) -> [MyDeviceRowModel] {
-        let profiles = (try? CodexCredentialVault.load()) ?? []
-        let titles = Dictionary(profiles.compactMap { profile in
-            profile.fingerprint.map { ($0, profile.title) }
-        }, uniquingKeysWith: { first, _ in first })
+        let profiles = savedCredentials(from: codex)
         return sortedRecords(from: codex).map { record in
-            rowModel(for: record, codex: codex, switchingDeviceId: switchingDeviceId, credentialTitles: titles)
+            rowModel(for: record, codex: codex, switchingDeviceId: switchingDeviceId, profiles: profiles)
         }
     }
 
@@ -68,35 +75,52 @@ enum MyDevicesPresentation {
         for trustedMac: CodexTrustedMacRecord,
         codex: CodexService,
         switchingDeviceId: String?,
-        credentialTitles: [String: String]? = nil
+        profiles: [SavedCodexCredential]? = nil
     ) -> MyDeviceRowModel {
         let identity = displayIdentity(for: trustedMac)
+        let isConnected = codex.hasReadySession(for: trustedMac.macDeviceId)
         return MyDeviceRowModel(
             deviceId: trustedMac.macDeviceId,
             primaryName: identity.primaryName,
             secondaryName: identity.secondaryName,
-            status: statusLabel(for: trustedMac, codex: codex, switchingDeviceId: switchingDeviceId),
+            status: statusLabel(for: trustedMac, codex: codex, switchingDeviceId: switchingDeviceId, isConnected: isConnected),
             detail: detailLabel(for: trustedMac, switchingDeviceId: switchingDeviceId),
-            credentialLabel: credentialTitles.map { credentialLabel(for: trustedMac.macDeviceId, codex: codex, titles: $0) },
+            credentialLabel: credentialLabel(for: trustedMac.macDeviceId, codex: codex, profiles: profiles),
             isCurrent: trustedMac.macDeviceId == codex.normalizedCurrentTrustedMacDeviceId,
-            isConnected: trustedMac.macDeviceId == codex.normalizedRelayMacDeviceId && codex.isConnected,
+            isConnected: isConnected,
             isSwitching: trustedMac.macDeviceId == switchingDeviceId,
             isVisibleInMenu: MyDeviceMenuVisibilityStore.isVisible(trustedMac.macDeviceId)
         )
     }
 
-    private static func credentialLabel(for deviceID: String, codex: CodexService, titles: [String: String]) -> String {
+    private static func credentialLabel(
+        for deviceID: String, codex: CodexService, profiles: [SavedCodexCredential]?, nameOnly: Bool = false
+    ) -> String {
         if codex.managedCredentialRestartingDeviceIDs.contains(deviceID) {
             return String(localized: "Switching Codex account…")
         }
-        guard let fingerprint = codex.managedCredentialStatusByDeviceID[deviceID] else {
-            return String(localized: "Codex account unverified")
+        let fingerprint = codex.managedCredentialStatusByDeviceID[deviceID]
+        if codex.isConnected, codex.secureSession?.macDeviceId == deviceID {
+            let verified = codex.liveManagedCredentialDeviceID == deviceID
+            if verified, let fingerprint {
+                if fingerprint.isEmpty { return String(localized: "Codex is signed out") }
+                if let profile = profiles?.first(where: { $0.fingerprint == fingerprint }) {
+                    return nameOnly ? profile.shortDisplayName : String(localized: "Codex account: \(profile.title)")
+                }
+            }
+            if let account = codex.liveManagedCredentialEmail, account.deviceID == deviceID {
+                if nameOnly {
+                    let matches = profiles?.filter { $0.email?.caseInsensitiveCompare(account.email) == .orderedSame } ?? []
+                    if !verified, matches.count == 1 { return matches[0].shortDisplayName }
+                    return SavedCodexCredential.emailUsername(account.email)
+                }
+                return String(localized: "Codex account: \(account.email)")
+            }
+            if verified, profiles != nil { return String(localized: "No matching saved account") }
+        } else if let fingerprint, let profile = profiles?.first(where: { $0.fingerprint == fingerprint }) {
+            return String(localized: "Last confirmed account: \(profile.title)")
         }
-        let isLive = codex.isConnected && codex.liveManagedCredentialDeviceID == deviceID
-        if let title = titles[fingerprint] {
-            return isLive ? String(localized: "Codex account: \(title)") : String(localized: "Last confirmed account: \(title)")
-        }
-        return isLive ? String(localized: "No matching saved account") : String(localized: "Codex account unverified")
+        return String(localized: "Codex account unverified")
     }
 
     private static func displayIdentity(for trustedMac: CodexTrustedMacRecord) -> (primaryName: String, secondaryName: String?) {
@@ -122,16 +146,15 @@ enum MyDevicesPresentation {
     private static func statusLabel(
         for trustedMac: CodexTrustedMacRecord,
         codex: CodexService,
-        switchingDeviceId: String?
+        switchingDeviceId: String?,
+        isConnected: Bool
     ) -> String {
+        if isConnected { return codex.connectionPhaseDisplayLabel }
+        if trustedMac.macDeviceId == codex.normalizedCurrentTrustedMacDeviceId {
+            return codex.isSessionReady ? String(localized: "Offline") : codex.connectionPhaseDisplayLabel
+        }
         if trustedMac.macDeviceId == switchingDeviceId {
             return String(localized: "Switching")
-        }
-        if trustedMac.macDeviceId == codex.normalizedRelayMacDeviceId && codex.isConnected {
-            return String(localized: "Connected")
-        }
-        if trustedMac.macDeviceId == codex.normalizedCurrentTrustedMacDeviceId {
-            return String(localized: "Selected")
         }
         if trustedMac.macDeviceId == codex.normalizedPreviousTrustedMacDeviceId {
             return String(localized: "Previous")
@@ -144,7 +167,7 @@ enum MyDevicesPresentation {
         switchingDeviceId: String?
     ) -> String? {
         if trustedMac.macDeviceId == switchingDeviceId {
-            return String(localized: "Reloading chats")
+            return nil
         }
 
         let formatter = RelativeDateTimeFormatter()

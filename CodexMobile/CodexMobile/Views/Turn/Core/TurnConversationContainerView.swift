@@ -14,6 +14,7 @@ struct TurnConversationContainerView: View {
     let isThreadRunning: Bool
     let runStartGeneration: Int
     let isSendInFlight: Bool
+    let supportsHistoryEditing: Bool
     let latestTurnTerminalState: CodexTurnTerminalState?
     let completedTurnIDs: Set<String>
     let stoppedTurnIDs: Set<String>
@@ -41,7 +42,7 @@ struct TurnConversationContainerView: View {
     let repositoryLoadingToastOverlay: AnyView
     let usageToastOverlay: AnyView
     let isRepositoryLoadingToastVisible: Bool
-    let onRetryUserMessage: (String) -> Void
+    let onSendEditedMessage: (CodexMessage, String) async throws -> Void
     let onTapAssistantRevert: (CodexMessage) -> Void
     let onTapSubagent: (CodexSubagentThreadPresentation) -> Void
     let onRevealEarlierMessages: (Int) -> Void
@@ -105,7 +106,7 @@ struct TurnConversationContainerView: View {
                 allowsAssistantPlanFallbackRecovery: allowsAssistantPlanFallbackRecovery,
                 threadMessagesForPlanMatching: threadMessagesForPlanMatching,
                 currentWorkingDirectory: currentWorkingDirectory,
-                isRetryAvailable: !isThreadRunning,
+                canEditUserMessage: supportsHistoryEditing && !isThreadRunning && !isSendInFlight,
                 errorMessage: errorMessage,
                 hidesErrorMessage: composerRecoveryAccessory != nil,
                 onReportError: onReportError,
@@ -119,7 +120,7 @@ struct TurnConversationContainerView: View {
                 isAwaitingAssistantResponse: isAwaitingAssistantResponse,
                 isComposerFocused: isComposerFocused,
                 isComposerAutocompletePresented: isComposerAutocompletePresented,
-                onRetryUserMessage: onRetryUserMessage,
+                onSendEditedMessage: onSendEditedMessage,
                 onTapAssistantRevert: onTapAssistantRevert,
                 onTapSubagent: onTapSubagent,
                 onRevealEarlierMessages: onRevealEarlierMessages,

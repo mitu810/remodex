@@ -165,7 +165,7 @@ extension CodexService {
         if let cursor, cursorHasValue(cursor) {
             params["cursor"] = cursor
         }
-        if requireCanonical {
+        if requireCanonical || defaults.bool(forKey: macScopedDefaultsKey("codex.historyEdited." + threadId)) {
             params["remodexRequireCanonical"] = .bool(true)
         }
 

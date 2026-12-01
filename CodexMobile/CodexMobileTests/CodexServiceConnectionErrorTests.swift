@@ -11,6 +11,34 @@ import UIKit
 
 @MainActor
 final class CodexServiceConnectionErrorTests: XCTestCase {
+    func testSocketLossReleasesAConnectingCallerBeforeItsOutstandingWriteReturns() async {
+        let service = CodexService()
+        let attemptID = UUID()
+        let deadline = Task<Void, Never> { try? await Task.sleep(for: .seconds(30)) }
+        let blocked = Task<Void, Never> { try? await Task.sleep(for: .seconds(30)) }
+        defer { blocked.cancel(); deadline.cancel() }
+
+        do {
+            try await withCheckedThrowingContinuation { (completion: CheckedContinuation<Void, Error>) in
+                service.isConnecting = true
+                service.connectionAttempt = CodexConnectionAttempt(
+                    id: attemptID, task: blocked, deadline: deadline, completion: completion
+                )
+                service.handleReceiveError(NWError.posix(.ECONNRESET))
+                // A broken implementation must fail the test, rather than hanging the suite.
+                if service.connectionAttempt != nil { completion.resume() }
+            }
+            XCTFail("The opening connection should fail with its socket error")
+        } catch {
+            XCTAssertEqual(error as? NWError, .posix(.ECONNRESET))
+        }
+        XCTAssertTrue(blocked.isCancelled)
+        XCTAssertTrue(deadline.isCancelled)
+        XCTAssertFalse(service.isConnecting)
+        XCTAssertNil(service.connectionAttempt)
+        XCTAssertTrue(service.shouldAutoReconnectOnForeground)
+    }
+
     func testKeepMacAwakePreferenceDefaultsToDisabled() {
         let suiteName = "CodexServiceConnectionErrorTests.keepMacAwake.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suiteName)!
@@ -354,7 +382,7 @@ final class CodexServiceConnectionErrorTests: XCTestCase {
         XCTAssertTrue(service.isRetryableSavedSessionConnectError(error))
         XCTAssertEqual(
             service.userFacingConnectFailureMessage(error),
-            "The saved Mac session is temporarily unavailable. Remodex will keep retrying. If you restarted the bridge on your Mac, scan the new QR code."
+            String(localized: "Trying to reach your paired device. Remodex will keep retrying.")
         )
     }
 
@@ -428,7 +456,7 @@ final class CodexServiceConnectionErrorTests: XCTestCase {
         XCTAssertEqual(service.connectionRecoveryState, .retrying(attempt: 0, message: "Reconnecting..."))
         XCTAssertEqual(
             service.lastErrorMessage,
-            "The saved Mac session is temporarily unavailable. Remodex will keep retrying. If you restarted the bridge on your Mac, scan the new QR code."
+            String(localized: "Trying to reach your paired device. Remodex will keep retrying.")
         )
     }
 
@@ -454,6 +482,20 @@ final class CodexServiceConnectionErrorTests: XCTestCase {
 
         XCTAssertTrue(service.prefersDirectRelayTransport(for: url))
         XCTAssertFalse(service.requiresLocalNetworkAuthorization(for: url))
+    }
+
+    func testDirectRetryIsLimitedToPublicPlainWebSockets() {
+        let service = CodexService()
+        XCTAssertTrue(service.canRetryDirectWebSocket(for: URL(string: "ws://relay.example.org:10017/relay")!))
+        XCTAssertFalse(service.canRetryDirectWebSocket(for: URL(string: "wss://relay.example.org/relay")!))
+        XCTAssertFalse(service.canRetryDirectWebSocket(for: URL(string: "ws://192.168.1.2:8080/relay")!))
+    }
+
+    func testSecureControlTimeoutIdentifiesTheMissingHandshakeReplyDuringRecovery() {
+        let service = CodexService()
+        let error = CodexSecureTransportError.timedOut("Timed out waiting for secureReady")
+        XCTAssertEqual(service.recoveryStatusMessage(for: error), "Timed out waiting for secureReady")
+        XCTAssertEqual(service.userFacingConnectFailureMessage(error), "Timed out waiting for secureReady")
     }
 
     func testDirectRelaySocketTimeoutRemainsRetryable() {

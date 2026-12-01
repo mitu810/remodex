@@ -50,6 +50,22 @@ struct SavedCodexCredential: Codable, Identifiable, Equatable {
         return email ?? String(localized: "ChatGPT Account")
     }
 
+    var shortDisplayName: String {
+        let nickname = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !nickname.isEmpty { return nickname }
+        if let object = (try? JSONSerialization.jsonObject(with: Data(authJSON.utf8))) as? [String: Any],
+           let tokens = object["tokens"] as? [String: Any], let token = tokens["id_token"] as? String,
+           let displayName = Self.claims(in: token)["name"] as? String {
+            let trimmed = displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty { return Self.emailUsername(trimmed) }
+        }
+        return Self.emailUsername(email ?? String(localized: "ChatGPT Account"))
+    }
+
+    static func emailUsername(_ value: String) -> String {
+        String(value.prefix { $0 != "@" })
+    }
+
     var fingerprint: String? {
         guard let encodedIdentity = Data(base64Encoded: identity),
               let parts = try? JSONDecoder().decode([String].self, from: encodedIdentity),
@@ -129,6 +145,9 @@ enum CodexCredentialVault {
               case .rpcError(let response) = serviceError else {
             return error.localizedDescription
         }
+        if response.data?.objectValue?["errorCode"]?.stringValue == "account_runtime_busy" {
+            return String(localized: "A Codex task or sign-in is still active on this device. Finish it before switching accounts. This does not mean the current account is signed out.")
+        }
         return NSLocalizedString(response.message, comment: "Account credential operation failure")
     }
 
@@ -170,6 +189,25 @@ enum CodexCredentialVault {
         replacement.usageSnapshot = saved.usageSnapshot
         credentials[index] = replacement
     }
+
+    static func replaceSaved(id: UUID, with imported: SavedCodexCredential) throws -> [SavedCodexCredential] {
+        try update { credentials in
+            guard let index = credentials.firstIndex(where: { $0.id == id }) else {
+                throw invalidCredential
+            }
+            let saved = credentials[index]
+            guard imported.identity == saved.identity else {
+                throw CodexServiceError.invalidInput(String(localized: "This file belongs to a different Codex account."))
+            }
+            // An explicit replacement can contain a newer credential even when
+            // its last_refresh timestamp is absent or older than the saved copy.
+            credentials[index] = try SavedCodexCredential(
+                authJSON: imported.authJSON,
+                id: saved.id,
+                name: saved.name
+            )
+        }
+    }
 }
 
 struct CodexAccountUsageSnapshot: Codable, Equatable, Sendable {
@@ -206,6 +244,7 @@ enum CodexCredentialApplyResult {
 
 extension CodexService {
     static let managedCredentialStatusDefaultsKey = "codex.credentials.deviceAccounts"
+    static let savedCredentialUsageViaBridgeDefaultsKey = "codex.credentials.usageViaBridge"
 
     func applySavedCredential(
         _ credential: SavedCodexCredential,
@@ -234,12 +273,14 @@ extension CodexService {
         }
         guard restartScheduled else {
             await refreshGPTAccountState()
-            return .alreadyActive
+            guard isConnected, liveManagedCredentialDeviceID == deviceID else { return .awaitingVerification }
+            return managedCredentialStatusByDeviceID[deviceID] == fingerprint ? .alreadyActive : .differentAccount
         }
 
         managedCredentialRestartingDeviceIDs.insert(deviceID)
         defer { managedCredentialRestartingDeviceIDs.remove(deviceID) }
         liveManagedCredentialDeviceID = nil
+        liveManagedCredentialEmail = nil
         onRestartScheduled()
 
         // A relay can keep the phone's socket alive while its paired bridge is
@@ -268,12 +309,23 @@ extension CodexService {
         return .awaitingVerification
     }
 
-    func recordManagedCredentialStatus(_ status: [String: JSONValue]?, for deviceID: String) {
+    func recordManagedCredentialStatus(from payload: [String: JSONValue], for deviceID: String) {
         guard isConnected, secureSession?.macDeviceId == deviceID else { return }
+        let status = payload["managedCredentialStatus"]?.objectValue
         let fingerprint = status?["fingerprint"]?.stringValue
         let hasValidFingerprint = fingerprint?.utf8.count == 64
             && fingerprint?.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) } == true
-        guard hasValidFingerprint || status?["signedIn"]?.boolValue == false else {
+        // Older shared bridges sometimes returned signedIn:false alongside a ChatGPT auth method.
+        let method = payload["authMethod"]?.stringValue?.lowercased()
+        let hasChatGPTMethod = method == "chatgpt" || method == "chatgptauthtokens"
+        let isSignedOut = status?["signedIn"]?.boolValue == false && !hasChatGPTMethod
+        let email = payload["email"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !isSignedOut, hasValidFingerprint || hasChatGPTMethod, let email, !email.isEmpty {
+            liveManagedCredentialEmail = (deviceID, email)
+        } else {
+            liveManagedCredentialEmail = nil
+        }
+        guard hasValidFingerprint || isSignedOut else {
             liveManagedCredentialDeviceID = nil
             return
         }
@@ -286,6 +338,7 @@ extension CodexService {
     func forgetManagedCredentialStatus(for deviceID: String) {
         managedCredentialStatusByDeviceID.removeValue(forKey: deviceID)
         if liveManagedCredentialDeviceID == deviceID { liveManagedCredentialDeviceID = nil }
+        if liveManagedCredentialEmail?.deviceID == deviceID { liveManagedCredentialEmail = nil }
         defaults.set(managedCredentialStatusByDeviceID, forKey: Self.managedCredentialStatusDefaultsKey)
     }
 
@@ -370,20 +423,23 @@ extension CodexService {
         if let deviceID {
             return try await checkSavedCredentialOnDevice(credential, deviceID: deviceID, renew: true)
         }
-        do {
-            let payload = try await CodexAccountUsageClient.read(credential: credential)
-            return CodexCredentialCheckResult(usage: savedCredentialUsageSnapshot(from: payload), credential: nil, renewalFailed: false)
-        } catch CodexAccountUsageClient.Failure.authenticationRejected {
-            // The linked host may already hold a newer token. Only read from a
-            // live device verified to use this account, without requesting renewal.
-            guard isConnected, let deviceID = secureSession?.macDeviceId,
-                  liveManagedCredentialDeviceID == deviceID,
-                  let fingerprint = credential.fingerprint,
-                  managedCredentialStatusByDeviceID[deviceID] == fingerprint else {
-                throw CodexAccountUsageClient.Failure.authenticationRejected
+        if usesBridgeForSavedCredentialUsage {
+            guard isConnected, let deviceID = secureSession?.macDeviceId else {
+                throw CodexServiceError.invalidInput(
+                    String(localized: "Connect to a paired device to check usage via its bridge.")
+                )
             }
-            return try await checkSavedCredentialOnDevice(credential, deviceID: deviceID, renew: false)
+            do {
+                return try await checkSavedCredentialOnDevice(credential, deviceID: deviceID, renew: false)
+            } catch CodexServiceError.rpcError(let error) where error.code == -32601 {
+                throw CodexServiceError.invalidResponse(
+                    String(localized: "Update the paired device’s bridge to check saved account usage.")
+                )
+            }
         }
+
+        let payload = try await CodexAccountUsageClient.read(credential: credential)
+        return CodexCredentialCheckResult(usage: savedCredentialUsageSnapshot(from: payload), credential: nil, renewalFailed: false)
     }
 
     private func checkSavedCredentialOnDevice(

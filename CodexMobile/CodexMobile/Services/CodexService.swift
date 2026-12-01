@@ -139,12 +139,6 @@ final class CodexURLSessionWebSocketDelegate: NSObject, URLSessionWebSocketDeleg
     }
 }
 
-enum RemodexBridgeRelease {
-    static let repository = "mitu810/remodex"
-    static let url = URL(string: "https://github.com/\(repository)/releases/latest")!
-    static let updateCommand = "node update-remodex-bridge.cjs"
-}
-
 struct CodexBridgeUpdatePrompt: Identifiable, Equatable, Sendable {
     let id = UUID()
     let title: String
@@ -302,6 +296,13 @@ enum CodexConnectionPhase: Equatable, Sendable {
     case connected
 }
 
+struct CodexConnectionAttempt {
+    let id: UUID
+    let task: Task<Void, Never>
+    let deadline: Task<Void, Never>
+    let completion: CheckedContinuation<Void, Error>
+}
+
 enum CodexPendingThreadComposerAction: Equatable, Sendable {
     case codeReview(target: CodexPendingCodeReviewTarget)
 }
@@ -394,6 +395,7 @@ final class ThreadTimelineState {
     var initialTurnsLoaded: Bool
     var olderHistoryLoadErrorMessage: String?
     var renderSnapshot: TurnTimelineRenderSnapshot
+    var displayIslandReasoning: RemodexDisplayIslandReasoning?
 
     init(threadID: String) {
         self.threadID = threadID
@@ -441,6 +443,7 @@ final class CodexService {
     }
     var isConnected = false
     var isConnecting = false
+    @ObservationIgnored var connectionAttempt: CodexConnectionAttempt?
     var isInitialized = false
     var isLoadingThreads = false
     // Tracks the non-blocking bootstrap that hydrates chats/models after the socket is ready.
@@ -529,6 +532,8 @@ final class CodexService {
     var hasPersistedSelectedModelId = false
     var selectedGitWriterModelId: String?
     var selectedReasoningEffort: String?
+    var composerSuggestions: [String: ComposerSuggestion] = [:]
+    @ObservationIgnored var followUpConfigWatches: [String: AsyncStream<Void>.Continuation] = [:]
     var selectedServiceTier: CodexServiceTier?
     // Per-chat runtime overrides let the composer diverge from app-wide defaults.
     var threadRuntimeOverridesByThreadID: [String: CodexThreadRuntimeOverride] = [:]
@@ -556,6 +561,8 @@ final class CodexService {
     var supportsTurnCollaborationMode = false
     // Runtime compatibility flag for `thread/start|turn/start.serviceTier` speed controls.
     var supportsServiceTier = true
+    @ObservationIgnored var desktopOwnedResumeThreadIDs: Set<String> = []
+    var usesSharedAppServer = false
     var supportsRuntimeSettingsSync = false
     @ObservationIgnored var runtimeSettingsUpdateTasks: [String: Task<Void, Never>] = [:]
     @ObservationIgnored var runtimeSettingsUpdateIDs: [String: UUID] = [:]
@@ -594,6 +601,11 @@ final class CodexService {
     @ObservationIgnored var provisionalPaginatedHistoryThreadIDs: Set<String> = []
     // Mirrors the bridge package version currently running on the Mac, if the bridge reports it.
     var bridgeInstalledVersion: String?
+    var bridgeVersionConnectionGeneration: Int?
+    var linuxRelayUpdateMigration: LinuxRelayUpdateMigration?
+    var relayInstalledVersion: String?
+    var managedRelayInstalledVersion: String?
+    var relayCanInstallRelease = false
     var bridgeCanInstallRelease = false
     // Mirrors the latest published bridge package version, when the bridge can resolve it.
     var latestBridgePackageVersion: String?
@@ -628,10 +640,13 @@ final class CodexService {
     // --- Internal wiring ------------------------------------------------------
 
     var webSocketConnection: NWConnection?
+    var openingWebSocketConnection: NWConnection?
     var webSocketSession: URLSession?
     var webSocketSessionDelegate: CodexURLSessionWebSocketDelegate?
     var webSocketTask: URLSessionWebSocketTask?
     var webSocketKeepAliveTask: Task<Void, Never>?
+    @ObservationIgnored var bridgeRecoveryProbeTask: Task<Void, Never>?
+    @ObservationIgnored var bridgeUpdateRecoveryDeadline: ContinuousClock.Instant?
     // Raw frame buffer used when the relay runs over manual TCP websocket framing.
     var manualWebSocketReadBuffer = Data()
     var usesManualWebSocketTransport = false
@@ -691,6 +706,7 @@ final class CodexService {
     // Dedupes concise activity feed lines per thread/turn to avoid visual spam.
     var recentActivityLineByThread: [String: CodexRecentActivityLine] = [:]
     var contextWindowUsageByThread: [String: ContextWindowUsage] = [:]
+    @ObservationIgnored var compactionUsageReads: Set<String> = []
     var rateLimitBuckets: [CodexRateLimitBucket] = []
     var accountUsageCredits: CodexAccountUsageCredits?
     // Distinguishes "not loaded yet" from "loaded successfully, but no visible buckets exist".
@@ -821,6 +837,9 @@ final class CodexService {
     var pushRegistrationGeneration = 0
     var shouldAutoReconnectOnForeground = false
     var managedCredentialStatusByDeviceID: [String: String]
+    var usesBridgeForSavedCredentialUsage: Bool {
+        didSet { defaults.set(usesBridgeForSavedCredentialUsage, forKey: Self.savedCredentialUsageViaBridgeDefaultsKey) }
+    }
     @ObservationIgnored var savedCredentialCheckTask: Task<Void, Error>?
     @ObservationIgnored var lastCredentialRenewalAttempt: [UUID: Date] = [:]
     var checkingSavedCredentialID: UUID?
@@ -829,6 +848,7 @@ final class CodexService {
     var savedCredentialRenewalFailures: [UUID: String] = [:]
     var managedCredentialRestartingDeviceIDs: Set<String> = []
     var liveManagedCredentialDeviceID: String?
+    var liveManagedCredentialEmail: (deviceID: String, email: String)?
     var managedCredentialDesktopRestartFailed = false
     // Test hook so connection handling can model `.inactive` without waiting for real app lifecycle changes.
     @ObservationIgnored var applicationStateProvider: () -> UIApplication.State = { UIApplication.shared.applicationState }
@@ -938,6 +958,7 @@ final class CodexService {
         self.defaults = defaults
         self.managedCredentialStatusByDeviceID =
             defaults.dictionary(forKey: Self.managedCredentialStatusDefaultsKey) as? [String: String] ?? [:]
+        self.usesBridgeForSavedCredentialUsage = defaults.bool(forKey: Self.savedCredentialUsageViaBridgeDefaultsKey)
         self.userNotificationCenter = userNotificationCenter ?? UNUserNotificationCenter.current()
         self.remoteNotificationRegistrar = remoteNotificationRegistrar ?? CodexApplicationRemoteNotificationRegistrar()
         self.trustedMacRegistry = codexTrustedMacRegistryFromSecureStore()
@@ -1202,13 +1223,17 @@ final class CodexService {
         return preferredWakeRelayURL != nil
     }
 
-    // Separates transport readiness from post-connect hydration so the UI can explain delays honestly.
-    var connectionPhase: CodexConnectionPhase {
-        if isConnecting {
-            return .connecting
-        }
+    var isSessionReady: Bool { isConnected && isInitialized }
 
-        guard isConnected else {
+    func hasReadySession(for deviceId: String) -> Bool {
+        isSessionReady && (secureSession?.macDeviceId ?? normalizedRelayMacDeviceId) == deviceId
+    }
+
+    // The relay can be live while Codex is still initializing the phone session.
+    var connectionPhase: CodexConnectionPhase {
+        guard isSessionReady else {
+            if isConnecting || isConnected { return .connecting }
+            if case .retrying = connectionRecoveryState { return .connecting }
             return .offline
         }
 
@@ -1226,27 +1251,23 @@ final class CodexService {
     var connectionPhaseDisplayLabel: String {
         switch connectionPhase {
         case .offline:
-            return "Offline"
+            return String(localized: "Offline")
         case .connecting:
-            return "Connecting"
+            return String(localized: "Connecting")
         case .loadingChats:
-            return "Loading chats"
+            return String(localized: "Loading")
         case .syncing:
-            return "Syncing"
+            return String(localized: "Syncing")
         case .connected:
-            return "Connected"
+            return String(localized: "Connected")
         }
-    }
-
-    var secureConnectionDisplayLabel: String? {
-        let label = secureConnectionState.statusLabel
-        return label.isEmpty || secureConnectionState == .notPaired ? nil : label
     }
 
     func setCurrentTrustedMacDeviceId(_ deviceId: String?) {
         let normalizedDeviceId = deviceId?
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .codexNilIfEmpty
+        cancelLinuxRelayUpdateIfSwitching(to: normalizedDeviceId)
         currentTrustedMacDeviceId = normalizedDeviceId
         if let normalizedDeviceId {
             SecureStore.writeString(normalizedDeviceId, for: CodexSecureKeys.currentTrustedMacDeviceId)
@@ -1271,20 +1292,44 @@ final class CodexService {
             return
         }
 
-        let bootstrapDeviceId = [
+        setCurrentTrustedMacDeviceId(fallbackTrustedMacDeviceId())
+    }
+
+    func fallbackTrustedMacDeviceId() -> String? {
+        let rememberedDeviceIds = [
+            secureSession?.macDeviceId,
+            normalizedPreviousTrustedMacDeviceId,
             normalizedRelayMacDeviceId,
             normalizedLastTrustedMacDeviceId,
         ]
         .compactMap { $0 }
-        .first { trustedMacRegistry.records[$0] != nil }
+        .filter { trustedMacRegistry.records[$0] != nil }
 
-        setCurrentTrustedMacDeviceId(bootstrapDeviceId)
+        if let liveDeviceId = secureSession?.macDeviceId, rememberedDeviceIds.contains(liveDeviceId) {
+            return liveDeviceId
+        }
+        if let reconnectDeviceId = rememberedDeviceIds.first(where: { deviceId in
+            (deviceId == normalizedRelayMacDeviceId && normalizedRelaySessionId != nil && normalizedRelayURL != nil)
+                || trustedMacRegistry.records[deviceId]?.relayURL?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+        }) {
+            return reconnectDeviceId
+        }
+
+        let records = trustedMacRegistry.records.values.sorted { left, right in
+            let leftDate = left.lastUsedAt ?? left.lastResolvedAt ?? left.lastPairedAt
+            let rightDate = right.lastUsedAt ?? right.lastResolvedAt ?? right.lastPairedAt
+            return leftDate == rightDate ? left.macDeviceId < right.macDeviceId : leftDate > rightDate
+        }
+        return records.first { $0.relayURL?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false }?.macDeviceId
+            ?? rememberedDeviceIds.first
+            ?? records.first?.macDeviceId
     }
 
     deinit {
         MainActor.assumeIsolated {
             networkPathMonitor?.cancel()
             trustedSessionResolveTask?.cancel()
+            bridgeRecoveryProbeTask?.cancel()
             messagePersistenceDebounceTask?.cancel()
             compactRuntimeItemCompletedFlushTask?.cancel()
             coalescedRevertRefreshTask?.cancel()

@@ -9,6 +9,7 @@ import SwiftUI
 struct SettingsConnectionCard: View {
     @Environment(CodexService.self) private var codex
     @State private var isShowingDisconnectConfirmation = false
+    let onForgetDevice: ((String) -> Void)?
     let onEditComputerName: () -> Void
 
     var body: some View {
@@ -19,9 +20,11 @@ struct SettingsConnectionCard: View {
             if let trustedPairPresentation = codex.trustedPairPresentation {
                 SettingsTrustedComputerCard(
                     presentation: trustedPairPresentation,
-                    connectionStatusLabel: connectionStatusLabel,
+                    connectionStatusLabel: codex.connectionPhaseDisplayLabel,
+                    isConnected: codex.connectionPhase == .connected,
                     onEditName: onEditComputerName
                 )
+                .id(SettingsSearchAnchor.deviceName)
             } else {
                 SettingsInlineMessage(text: String(localized: "No paired device yet. Scan the QR code from your computer to connect."))
             }
@@ -36,7 +39,7 @@ struct SettingsConnectionCard: View {
                 }
             }
 
-            if case .retrying(_, let message) = codex.connectionRecoveryState,
+            if !codex.isSessionReady, case .retrying(_, let message) = codex.connectionRecoveryState,
                !message.isEmpty {
                 SettingsInlineMessage(text: message)
             }
@@ -48,17 +51,19 @@ struct SettingsConnectionCard: View {
             if codex.supportsKeepAwakeWhileBridgeRuns {
                 Toggle("Keep device reachable", isOn: keepMacAwakeWhileBridgeRunsBinding)
                     .tint(settingsToggleTintColor)
+                    .id(SettingsSearchAnchor.keepAwake)
             }
 
-            if codex.isConnected {
+            if codex.isSessionReady {
                 SettingsButton(String(localized: "Disconnect"), role: .destructive) {
                     HapticFeedback.shared.triggerImpactFeedback()
                     isShowingDisconnectConfirmation = true
                 }
-            } else if codex.hasTrustedMacReconnectCandidate {
+            } else if codex.hasTrustedMacReconnectCandidate, let onForgetDevice {
                 SettingsButton(String(localized: "Forget Pair"), role: .destructive) {
                     HapticFeedback.shared.triggerImpactFeedback()
-                    codex.forgetTrustedMac()
+                    guard let deviceId = codex.normalizedCurrentTrustedMacDeviceId else { return }
+                    onForgetDevice(deviceId)
                 }
             }
         }
@@ -103,21 +108,6 @@ struct SettingsConnectionCard: View {
             return true
         case .offline, .connected:
             return false
-        }
-    }
-
-    private var connectionStatusLabel: String {
-        switch codex.connectionPhase {
-        case .offline:
-            return String(localized: "Offline")
-        case .connecting:
-            return String(localized: "Connecting")
-        case .loadingChats:
-            return String(localized: "Loading")
-        case .syncing:
-            return String(localized: "Syncing")
-        case .connected:
-            return String(localized: "Connected")
         }
     }
 

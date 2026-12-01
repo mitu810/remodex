@@ -10,7 +10,7 @@ import UIKit
 
 // The handoff and fork dialogs are mutually exclusive overlays that share the
 // same worktree creation surface.
-private enum TurnWorktreeOverlayRoute: Equatable {
+enum TurnWorktreeOverlayRoute: Equatable {
     case handoff
     case fork
 }
@@ -22,14 +22,14 @@ struct TurnView: View {
     private let onInitialAssistantResponseTrackingConsumed: (() -> Void)?
     var onOpenTerminal: ((String?) -> Void)? = nil
 
-    @Environment(CodexService.self) private var codex
+    @Environment(CodexService.self) var codex
     @Environment(SubscriptionService.self) private var subscriptions
-    @Environment(\.openURL) private var openURL
-    @Environment(\.reconnectAction) private var reconnectAction
-    @Environment(\.wakeMacDisplayAction) private var wakeMacDisplayAction
-    @Environment(\.scenePhase) private var scenePhase
-    @State private var viewModel: TurnViewModel
-    @State private var isInputFocused = false
+    @Environment(\.openURL) var openURL
+    @Environment(\.reconnectAction) var reconnectAction
+    @Environment(\.wakeMacDisplayAction) var wakeMacDisplayAction
+    @Environment(\.scenePhase) var scenePhase
+    @State var viewModel: TurnViewModel
+    @State var isInputFocused = false
     @State private var isShowingThreadPathSheet = false
     @State private var isShowingStatusSheet = false
     @State private var isShowingGoalSheet = false
@@ -39,20 +39,21 @@ struct TurnView: View {
     @State private var isLoadingRepositoryDiff = false
     @State private var repositoryDiffPresentation: TurnDiffPresentation?
     @State private var assistantRevertSheetState: AssistantRevertSheetState?
-    @State private var alertApprovalRequest: CodexApprovalRequest?
-    @State private var isApprovalAlertPresented = false
+    @State var alertApprovalRequest: CodexApprovalRequest?
+    @State var isApprovalAlertPresented = false
     @State private var isShowingMacHandoffConfirm = false
-    @State private var worktreeOverlayRoute: TurnWorktreeOverlayRoute?
+    @State var worktreeOverlayRoute: TurnWorktreeOverlayRoute?
     @State private var macHandoffErrorMessage: String?
     @State private var isHandingOffToMac = false
     @State private var retiredWorktreeCleanupPath: String?
     @State private var isRetiredWorktreeCleanupPresented = false
     @State private var isStartingSiblingChat = false
-    @State private var isForkingThread = false
-    @State private var checkedOutElsewhereAlert: CheckedOutElsewhereAlert?
-    @StateObject private var voiceInput = VoiceInputCoordinator()
+    @State var isForkingThread = false
+    @State var checkedOutElsewhereAlert: CheckedOutElsewhereAlert?
+    @StateObject var voiceInput = VoiceInputCoordinator()
     @State private var hasConsumedInitialAssistantResponseTracking = false
     @State private var workspaceFilePreviewRequest: WorkspaceFilePreviewRequest?
+    @State private var visualizationPreviewRequest: AssistantVisualizationPreviewRequest?
 
     init(
         thread: CodexThread,
@@ -143,6 +144,7 @@ struct TurnView: View {
                 isThreadRunning: isThreadRunning,
                 runStartGeneration: renderSnapshot.runStartGeneration,
                 isSendInFlight: viewModel.isSending,
+                supportsHistoryEditing: resolvedThread.runtimeProvider == .codex,
                 latestTurnTerminalState: renderSnapshot.latestTurnTerminalState,
                 completedTurnIDs: renderSnapshot.completedTurnIDs,
                 stoppedTurnIDs: renderSnapshot.stoppedTurnIDs,
@@ -190,10 +192,8 @@ struct TurnView: View {
                 repositoryLoadingToastOverlay: AnyView(EmptyView()),
                 usageToastOverlay: AnyView(EmptyView()),
                 isRepositoryLoadingToastVisible: false,
-                onRetryUserMessage: { messageText in
-                    viewModel.input = messageText
-                    viewModel.saveLocalDraft(codex: codex, threadID: thread.id)
-                    isInputFocused = true
+                onSendEditedMessage: { message, text in
+                    try await viewModel.sendEditedMessage(message, text: text, codex: codex, subscriptions: subscriptions)
                 },
                 onTapAssistantRevert: { message in
                     startAssistantRevertPreview(message: message, gitWorkingDirectory: gitWorkingDirectory)
@@ -221,14 +221,21 @@ struct TurnView: View {
                     viewModel.clearComposerAutocomplete()
                 }
             )
+        .modifier(ComposerUsagePopoverHost(threadID: thread.id, isInputFocused: $isInputFocused))
+        .gesture(TurnReadOnlySelectionDismissal())
         .environment(\.openURL, OpenURLAction { url in
+            if url.scheme == AssistantVisualizationLink.scheme {
+                guard let path = AssistantVisualizationLink.path(from: url) else { return .discarded }
+                visualizationPreviewRequest = AssistantVisualizationPreviewRequest(path: path, threadID: thread.id)
+                return .handled
+            }
             guard let path = WorkspaceFileLinkResolver.localPath(from: url) else {
                 return .systemAction
             }
             workspaceFilePreviewRequest = WorkspaceFilePreviewRequest(
                 path: path,
-                currentWorkingDirectory: WorkspaceFileDownload.supports(path)
-                    ? resolvedThread.normalizedProjectPath : gitWorkingDirectory
+                currentWorkingDirectory: resolvedThread.normalizedProjectPath,
+                threadID: thread.id
             )
             return .handled
         })
@@ -344,6 +351,9 @@ struct TurnView: View {
                 request: request,
                 onDismiss: { workspaceFilePreviewRequest = nil }
             )
+        }
+        .fullScreenCover(item: $visualizationPreviewRequest) { request in
+            AssistantVisualizationPreviewScreen(request: request)
         }
         .photosPicker(
             isPresented: isPhotoPickerPresentedBinding,
@@ -720,7 +730,7 @@ struct TurnView: View {
     }
 
     // Matches the root fallback gate so the turn card only offers wake after the silent attempt already ran.
-    private var shouldOfferWakeSavedMacDisplayAction: Bool {
+    var shouldOfferWakeSavedMacDisplayAction: Bool {
         canWakeSavedMacDisplay && wakeMacDisplayAction != nil
     }
 
@@ -789,7 +799,7 @@ struct TurnView: View {
     }
 
     // Opens the local session summary and refreshes both thread context usage and rate limits.
-    private func presentStatusSheet() {
+    func presentStatusSheet() {
         isShowingStatusSheet = true
 
         Task {
@@ -798,7 +808,7 @@ struct TurnView: View {
     }
 
     // Opens the thread goal sheet, optionally prefilled with leftover composer draft text.
-    private func presentGoalSheet(objectivePrefill: String?) {
+    func presentGoalSheet(objectivePrefill: String?) {
         guard thread.runtimeProvider == .codex else { return }
         goalSheetObjectivePrefill = objectivePrefill
         // Remember the composer text backing the prefill so submission can consume it.
@@ -838,17 +848,17 @@ struct TurnView: View {
     }
 
     // One-tap resume back to the active goal state from the chip prompt.
-    private func resumeThreadGoal() {
+    func resumeThreadGoal() {
         updateThreadGoal { try await codex.setThreadGoal(threadId: thread.id, status: .active) }
     }
 
     // "Stop" on the chip pauses the goal: continuation halts but state and accounting survive.
-    private func pauseThreadGoal() {
+    func pauseThreadGoal() {
         updateThreadGoal { try await codex.setThreadGoal(threadId: thread.id, status: .paused) }
     }
 
     // "Remove" on the chip clears the goal after the inline confirmation.
-    private func removeThreadGoal() {
+    func removeThreadGoal() {
         updateThreadGoal { _ = try await codex.clearThreadGoal(threadId: thread.id) }
     }
 
@@ -933,7 +943,7 @@ struct TurnView: View {
         )
     }
 
-    private func handleSend() {
+    func handleSend() {
         guard !isVoiceInputActive else { return }
         // `/goal <objective>` typed inline opens the goal sheet with the objective
         // prefilled instead of sending a chat message (Codex TUI parity).
@@ -1031,7 +1041,7 @@ struct TurnView: View {
         )
     }
 
-    private func canRunGitAction(
+    func canRunGitAction(
         isThreadRunning: Bool,
         gitWorkingDirectory: String?,
         requiresIdleThread: Bool = true
@@ -1045,7 +1055,7 @@ struct TurnView: View {
     }
 
     // Re-resolves the active thread so handoff/reconnect UI always uses the freshest cwd + title.
-    private var currentResolvedThread: CodexThread {
+    var currentResolvedThread: CodexThread {
         codex.thread(for: thread.id) ?? thread
     }
 
@@ -1083,7 +1093,7 @@ struct TurnView: View {
         ) && !viewModel.isCreatingGitWorktree
     }
 
-    private func handleWorktreeHandoffTap(currentThread: CodexThread) {
+    func handleWorktreeHandoffTap(currentThread: CodexThread) {
         guard currentThread.runtimeProvider != .opencode else { return }
         if currentThread.isManagedWorktreeProject {
             Task { @MainActor in
@@ -1353,7 +1363,7 @@ struct TurnView: View {
     }
 
     // Forks the current conversation into the Local checkout when possible.
-    private func startLocalFork() {
+    func startLocalFork() {
         Task { @MainActor in
             guard !isForkingThread else { return }
             let sourceThread = currentResolvedThread
@@ -1440,431 +1450,6 @@ struct TurnView: View {
     }
 
     // Re-resolves the thread at action time so follow-up chats inherit the freshest cwd after sync/reconnect.
-    private func resolvedProjectPathForFollowUpThread() -> String? {
-        let currentThread = codex.thread(for: thread.id) ?? thread
-        guard !SidebarThreadGrouping.isRootlessChatThread(currentThread) else {
-            return nil
-        }
-        return currentThread.normalizedProjectPath
-    }
-
-    // Creates a fresh thread in the same project and opens it straight into the review flow.
-    private func startCodeReviewThread(target: TurnComposerReviewTarget) {
-        Task { @MainActor in
-            do {
-                _ = try await codex.startThreadIfReady(
-                    preferredProjectPath: resolvedProjectPathForFollowUpThread(),
-                    pendingComposerAction: .codeReview(target: target.codexPendingTarget)
-                )
-                viewModel.clearComposerReviewSelection()
-                viewModel.saveLocalDraft(codex: codex, threadID: thread.id, persistToDisk: true)
-            } catch {
-                if let message = codex.userFacingTurnErrorMessageForFooter(from: error),
-                   codex.lastErrorMessage?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true {
-                    codex.lastErrorMessage = message
-                }
-            }
-        }
-    }
-
-    private var isPhotoPickerPresentedBinding: Binding<Bool> {
-        Binding(
-            get: { viewModel.isPhotoPickerPresented },
-            set: { viewModel.isPhotoPickerPresented = $0 }
-        )
-    }
-
-    private var isCameraPresentedBinding: Binding<Bool> {
-        Binding(
-            get: { viewModel.isCameraPresented },
-            set: { viewModel.isCameraPresented = $0 }
-        )
-    }
-
-    private var photoPickerItemsBinding: Binding<[PhotosPickerItem]> {
-        Binding(
-            get: { viewModel.photoPickerItems },
-            set: { viewModel.photoPickerItems = $0 }
-        )
-    }
-
-    // MARK: - Derived UI state
-
-    private var orderedModelOptions: [CodexModelOption] {
-        TurnComposerMetaMapper.orderedModels(from: codex.availableModels)
-    }
-
-    private var reasoningDisplayOptions: [TurnComposerReasoningDisplayOption] {
-        TurnComposerMetaMapper.reasoningDisplayOptions(
-            from: codex.supportedReasoningEffortsForSelectedModel(threadId: thread.id).map(\.reasoningEffort)
-        )
-    }
-
-    private var selectedModelTitle: String {
-        if currentResolvedThread.runtimeProvider == .opencode {
-            let modelID = currentResolvedThread.model
-            return TurnComposerMetaMapper.openCodeRuntimeLabelParts(
-                modelID: modelID,
-                option: codex.openCodeModel(id: modelID)
-            ).modelPart
-        }
-        if let selectedModel = codex.selectedModelOption(threadId: thread.id) {
-            return TurnComposerMetaMapper.modelTitle(for: selectedModel)
-        }
-
-        return TurnComposerMetaMapper.modelTitle(
-            forIdentifier: codex.visibleSelectedModelIDForComposer(threadId: thread.id)
-        )
-    }
-
-    private var approvalForThread: CodexApprovalRequest? {
-        codex.pendingApproval(for: thread.id)
-    }
-
-    private var approvalRequestChangeToken: String? {
-        guard let request = approvalForThread else {
-            return nil
-        }
-
-        let reason = request.reason?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let command = request.command?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        return [request.id, reason, command].joined(separator: "|")
-    }
-
-    private func syncApprovalAlertPresentation() {
-        alertApprovalRequest = approvalForThread
-        isApprovalAlertPresented = alertApprovalRequest != nil
-    }
-
-    private func restoreApprovalAlert(afterFailureOf request: CodexApprovalRequest) {
-        alertApprovalRequest = approvalForThread ?? request
-        isApprovalAlertPresented = alertApprovalRequest != nil
-    }
-
-    private var parentThread: CodexThread? {
-        guard let parentThreadId = thread.parentThreadId else {
-            return nil
-        }
-
-        return codex.thread(for: parentThreadId)
-    }
-
-    private func threadNavigationContext(for thread: CodexThread) -> TurnThreadNavigationContext? {
-        guard let path = thread.gitWorkingDirectory,
-              !path.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            return nil
-        }
-        let fullPath = path.trimmingCharacters(in: .whitespacesAndNewlines)
-        let folderName = fullPath.pathDisplayName
-        return TurnThreadNavigationContext(
-            folderName: folderName,
-            subtitle: folderName,
-            fullPath: fullPath
-        )
-    }
-
-    @ViewBuilder
-    private func composerWithSubagentAccessory(
-        currentThread: CodexThread,
-        activeTurnID: String?,
-        isThreadRunning: Bool,
-        isEmptyThread: Bool,
-        isWorktreeProject: Bool,
-        activeFileChangeStatus: FileChangeStatusSnapshot?,
-        showsGitControls: Bool,
-        gitWorkingDirectory: String?
-    ) -> some View {
-        VStack(spacing: 8) {
-            if let parentThread = parentThread {
-                SubagentParentAccessoryCard(
-                    parentTitle: parentThread.displayTitle,
-                    agentLabel: codex.resolvedSubagentDisplayLabel(threadId: thread.id, agentId: thread.agentId)
-                        ?? String(localized: "Subagent"),
-                    onTap: { openThread(parentThread.id) }
-                )
-                .padding(.horizontal, 12)
-                .transition(.move(edge: .bottom).combined(with: .opacity))
-            }
-
-            if isForkingThread {
-                forkLoadingNotice
-                    .padding(.horizontal, 12)
-                    .transition(.move(edge: .bottom).combined(with: .opacity))
-            }
-
-            TurnComposerHostView(
-                viewModel: viewModel,
-                codex: codex,
-                thread: currentThread,
-                usesThreadRuntimeSettings: true,
-                activeTurnID: activeTurnID,
-                isThreadRunning: isThreadRunning,
-                isEmptyThread: isEmptyThread,
-                isWorktreeProject: isWorktreeProject,
-                activeFileChangeStatus: activeFileChangeStatus,
-                threadGoal: currentThread.runtimeProvider == .codex ? codex.goalByThreadID[thread.id] : nil,
-                canForkLocally: currentThread.runtimeProvider == .codex && showsGitControls && gitWorkingDirectory != nil && WorktreeFlowCoordinator.localForkProjectPath(
-                    for: currentThread,
-                    localCheckoutPath: viewModel.gitLocalCheckoutPath
-                ) != nil,
-                isInputFocused: $isInputFocused,
-                orderedModelOptions: orderedModelOptions,
-                selectedModelTitle: selectedModelTitle,
-                reasoningDisplayOptions: reasoningDisplayOptions,
-                showsGitControls: showsGitControls && viewModel.isGitRepositoryInitialized,
-                isGitBranchSelectorEnabled: viewModel.isGitRepositoryInitialized && canRunGitAction(
-                    isThreadRunning: isThreadRunning,
-                    gitWorkingDirectory: gitWorkingDirectory
-                ),
-                onSelectGitBranch: { branch in
-                    guard canRunGitAction(
-                        isThreadRunning: isThreadRunning,
-                        gitWorkingDirectory: gitWorkingDirectory
-                    ) else { return }
-
-                    if let worktreePath = viewModel.worktreePathForCheckedOutElsewhereBranch(branch) {
-                        if let target = TurnWorktreeRouting.comparableProjectPath(worktreePath),
-                           target == TurnWorktreeRouting.comparableProjectPath(currentThread.normalizedProjectPath) {
-                            return
-                        }
-
-                        let existingThread = WorktreeFlowCoordinator.liveThreadForCheckedOutElsewhereBranch(
-                            projectPath: worktreePath,
-                            codex: codex,
-                            currentThread: currentThread
-                        )
-                        checkedOutElsewhereAlert = CheckedOutElsewhereAlert(
-                            branch: branch,
-                            threadID: existingThread?.id
-                        )
-                        return
-                    }
-
-                    viewModel.requestSwitchGitBranch(
-                        to: branch,
-                        codex: codex,
-                        workingDirectory: gitWorkingDirectory,
-                        threadID: thread.id,
-                        activeTurnID: activeTurnID
-                    )
-                },
-                onCreateGitBranch: { branchName in
-                    guard canRunGitAction(
-                        isThreadRunning: isThreadRunning,
-                        gitWorkingDirectory: gitWorkingDirectory
-                    ) else { return }
-
-                    viewModel.requestCreateGitBranch(
-                        named: branchName,
-                        codex: codex,
-                        workingDirectory: gitWorkingDirectory,
-                        threadID: thread.id,
-                        activeTurnID: activeTurnID
-                    )
-                },
-                onRefreshGitBranches: {
-                    guard showsGitControls, viewModel.isGitRepositoryInitialized else { return }
-                    viewModel.refreshGitBranchTargets(
-                        codex: codex,
-                        workingDirectory: gitWorkingDirectory,
-                        threadID: thread.id
-                    )
-                },
-                onStartCodeReviewThread: startCodeReviewThread,
-                onStartForkThreadLocally: startLocalFork,
-                onOpenForkWorktree: {
-                    guard currentThread.runtimeProvider == .codex else { return }
-                    worktreeOverlayRoute = .fork
-                },
-                onOpenWorktreeHandoff: {
-                    guard currentThread.runtimeProvider == .codex else { return }
-                    handleWorktreeHandoffTap(currentThread: currentThread)
-                },
-                onOpenFeedbackMail: {
-                    openURL(AppEnvironment.feedbackMailtoURL(
-                        errorMessage: codex.lastErrorMessage,
-                        threadId: thread.id,
-                        isConnected: codex.isConnected,
-                        cliVersion: codex.bridgeInstalledVersion
-                    ))
-                },
-                onShowStatus: presentStatusSheet,
-                onShowGoal: { objectivePrefill in
-                    presentGoalSheet(objectivePrefill: objectivePrefill)
-                },
-                onRemoveGoal: { removeThreadGoal() },
-                onResumeGoal: { resumeThreadGoal() },
-                onPauseGoal: { pauseThreadGoal() },
-                voiceButtonPresentation: voiceButtonPresentation,
-                isVoiceInputActive: isVoiceInputActive,
-                isVoiceRecording: voiceInput.isRecording,
-                voiceAudioLevels: voiceInput.audioLevels,
-                voiceRecordingDuration: voiceInput.recordingDuration,
-                onTapVoice: handleVoiceButtonTap,
-                onCancelVoiceRecording: cancelVoiceInputIfNeeded,
-                onSend: handleSend
-            )
-        }
-    }
-
-    private var isVoiceInputActive: Bool {
-        voiceInput.isInputActive
-    }
-
-    // Mirrors the mic CTA state so the composer can swap between ready, record, and stop.
-    private var voiceButtonPresentation: TurnComposerVoiceButtonPresentation {
-        voiceInput.buttonPresentation(isConnected: codex.isConnected)
-    }
-
-    // Switches the mic button between login, recording, and transcription states.
-    private func handleVoiceButtonTap() {
-        voiceInput.handleButtonTap(
-            codex: codex,
-            onTranscript: applyVoiceTranscript,
-            onDismissInput: dismissVoiceInputFocus
-        )
-    }
-
-    // User-initiated cancel should abort both capture and any just-started transcription race.
-    private func cancelVoiceInputIfNeeded() {
-        voiceInput.cancelInputIfNeeded()
-    }
-
-    private func handleVoiceRecordingDuration(_ duration: TimeInterval) {
-        voiceInput.handleRecordingDuration(
-            duration,
-            codex: codex,
-            onTranscript: applyVoiceTranscript,
-            onDismissInput: dismissVoiceInputFocus
-        )
-    }
-
-    // Losing the active scene stops capture; completion is best-effort while this view stays alive.
-    private func handleVoiceScenePhaseChange(_ phase: ScenePhase) {
-        voiceInput.handleScenePhaseChange(
-            phase,
-            codex: codex,
-            onTranscript: applyVoiceTranscript,
-            onDismissInput: dismissVoiceInputFocus
-        )
-    }
-
-    // Navigation away cancels voice work instead of promising background completion.
-    private func handleVoiceViewDisappear() {
-        voiceInput.handleViewDisappear(
-            scenePhase: scenePhase,
-            codex: codex,
-            onTranscript: applyVoiceTranscript,
-            onDismissInput: dismissVoiceInputFocus
-        )
-    }
-
-    // Resets UI state when iOS invalidates the mic route underneath an active recording.
-    private func handleVoiceCaptureInvalidation() {
-        voiceInput.handleCaptureInvalidation(codex: codex)
-    }
-
-    private func handleVoiceRecoveryAction(_ action: VoiceRecoveryAction) {
-        switch action {
-        case .reconnect:
-            reconnectAction?()
-        case .openMacLogin:
-            voiceInput.startVoiceLoginOnMac(codex: codex)
-        case .showSetupHelp:
-            voiceInput.isShowingSetupSheet = true
-        case .openSystemSettings:
-            guard let settingsURL = URL(string: UIApplication.openSettingsURLString) else {
-                return
-            }
-            openURL(settingsURL)
-        case .none:
-            break
-        }
-    }
-
-    private func handleConnectionRecoveryAction() {
-        if shouldOfferWakeSavedMacDisplayAction {
-            wakeMacDisplayAction?()
-            return
-        }
-
-        reconnectAction?()
-    }
-
-    private func applyVoiceTranscript(_ transcript: String) {
-        viewModel.appendVoiceTranscript(transcript)
-        viewModel.saveLocalDraft(codex: codex, threadID: thread.id, persistToDisk: true)
-    }
-
-    private func dismissVoiceInputFocus() {
-        // Keep voice flows keyboard-free; users can tap into the draft afterward if they want to edit.
-        isInputFocused = false
-    }
-
-    private var forkLoadingNotice: some View {
-        HStack(spacing: 10) {
-            ProgressView()
-                .controlSize(.small)
-
-            VStack(alignment: .leading, spacing: 2) {
-                Text("Creating fork...")
-                    .font(AppFont.subheadline(weight: .semibold))
-                Text("Opening the new chat")
-                    .font(AppFont.caption())
-                    .foregroundStyle(.secondary)
-            }
-
-            Spacer(minLength: 0)
-        }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 10)
-        .adaptiveGlass(.regular, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
-    }
-
-    private func openThread(_ threadId: String) {
-        codex.activeThreadId = threadId
-        codex.markThreadAsViewed(threadId)
-        Task { @MainActor in
-            // Coalesces with the destination view's lifecycle trigger so cross-thread
-            // jumps run a single resume/history pipeline instead of a duplicate sync.
-            await codex.prepareThreadForDisplay(threadId: threadId)
-        }
-    }
-
-    // MARK: - Empty State
-
-    private var loadingState: some View {
-        ChatEmptyStatePlaceholder(
-            title: Text("Loading chat..."),
-            subtitle: String(localized: "Fetching the latest messages for this conversation.")
-        )
-    }
-
-    private func resolvedEmptyState(for phase: CodexService.ThreadDisplayPhase) -> AnyView {
-        switch phase {
-        case .loading:
-            return AnyView(loadingState)
-        case .empty, .ready:
-            return AnyView(emptyState)
-        }
-    }
-
-    private var emptyState: some View {
-        ChatEmptyStatePlaceholder(
-            title: ChatEmptyStateTitleBuilder.makeTitle(for: emptyStateFolderName),
-            subtitle: String(localized: "Chats are End-to-end encrypted")
-        )
-    }
-
-    private var emptyStateFolderName: String? {
-        let resolvedThread = currentResolvedThread
-        guard !SidebarThreadGrouping.isRootlessChatThread(resolvedThread),
-              let cwd = resolvedThread.gitWorkingDirectory else { return nil }
-        let display = cwd.pathDisplayName
-        // Defensive: pathDisplayName falls back to the input, so only nil out
-        // when there's no usable folder portion at all (empty cwd after split).
-        return display.isEmpty ? nil : display
-    }
 }
 
 

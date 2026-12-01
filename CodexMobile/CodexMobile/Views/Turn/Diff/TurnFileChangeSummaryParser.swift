@@ -67,7 +67,7 @@ struct TurnFileChangeSummary {
 
 enum TurnFileChangeSummaryParser {
     // Extracts per-file +/- totals from file-change prose + fenced diff blocks.
-    static func parse(from text: String) -> TurnFileChangeSummary? {
+    static func parse(from text: String, includeDeclaredFiles: Bool = false) -> TurnFileChangeSummary? {
         let lines = text.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
         var lineIndex = 0
         var currentPath: String?
@@ -210,7 +210,8 @@ enum TurnFileChangeSummaryParser {
             let hasPatchEvidence = pathsWithDiffBodyEvidence.contains(path)
                 || pathsWithNonZeroInlineTotals.contains(path)
             let hasActionWithEvidence = inferredAction != nil && hasPatchEvidence
-            guard hasNonZeroTotals || hasActionWithEvidence else {
+            let isDeclaredFile = includeDeclaredFiles && kindsByPath[path] != nil && inferredAction != nil
+            guard hasNonZeroTotals || hasActionWithEvidence || isDeclaredFile else {
                 return nil
             }
 

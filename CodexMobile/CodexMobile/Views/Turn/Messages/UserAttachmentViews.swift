@@ -62,26 +62,60 @@ struct TimelineImageThumbnail: View {
 
 struct UserAttachmentStrip: View {
     let attachments: [CodexImageAttachment]
+    let threadId: String
+    let messageId: String
+    var historyItemId: String? = nil
     var currentWorkingDirectory: String? = nil
     var alignment: HorizontalAlignment = .trailing
 
-    @State private var previewImage: PreviewImagePayload?
+    @Environment(CodexService.self) private var codex
+    @State private var preview: AttachmentPreview?
+    @State private var recoveringAttachmentId: String?
     @State private var isPreviewUnavailable = false
     @State private var previewErrorText = ""
+
+    private enum AttachmentPreview: Identifiable {
+        case inline(PreviewImagePayload)
+        case remote(AssistantMarkdownImageReference)
+
+        var id: String {
+            switch self {
+            case .inline(let payload): payload.id
+            case .remote(let reference): reference.id
+            }
+        }
+    }
 
     var body: some View {
         VStack(alignment: alignment, spacing: 4) {
             ForEach(attachments) { attachment in
-                if !attachment.hasPreviewPayload,
-                   let reference = Self.workspaceReference(for: attachment, cwd: currentWorkingDirectory) {
-                    AssistantMarkdownImagePreviewButton(reference: reference, currentWorkingDirectory: currentWorkingDirectory)
+                if !attachment.hasFullResolutionPayload,
+                   let reference = Self.workspaceReference(
+                       for: attachment, cwd: currentWorkingDirectory, historyThreadId: threadId, historyItemId: historyItemId
+                   ) {
+                    AssistantMarkdownImagePreviewButton(
+                        reference: reference,
+                        currentWorkingDirectory: currentWorkingDirectory,
+                        thumbnail: UserAttachmentThumbnailCache.image(for: attachment),
+                        prefersOriginal: true
+                    )
                 } else {
                     attachmentButton(attachment)
                 }
             }
         }
-        .fullScreenCover(item: $previewImage) { payload in
-            ZoomableImagePreviewScreen(payload: payload, onDismiss: { previewImage = nil })
+        .fullScreenCover(item: $preview) { request in
+            switch request {
+            case .inline(let payload):
+                ZoomableImagePreviewScreen(payload: payload, onDismiss: { preview = nil })
+            case .remote(let reference):
+                AssistantWorkspaceImagePreviewScreen(
+                    reference: reference,
+                    currentWorkingDirectory: currentWorkingDirectory,
+                    prefersOriginal: true,
+                    onDismiss: { preview = nil }
+                )
+            }
         }
         .alert("Image unavailable", isPresented: $isPreviewUnavailable) {
             Button("OK", role: .cancel) {}
@@ -94,33 +128,66 @@ struct UserAttachmentStrip: View {
         let fileName = attachment.displayFileName ?? String(localized: "Image")
         return Button {
             HapticFeedback.shared.triggerImpactFeedback(style: .light)
-            if let image = AttachmentPreviewImageResolver.resolve(attachment) {
-                previewImage = PreviewImagePayload(image: image, title: fileName)
-            } else {
-                previewErrorText = attachment.isElidedHistoryPlaceholder
-                    ? String(localized: "This attachment needs a bridge update and a chat reload before it can be viewed.")
-                    : String(localized: "No preview data is available for this attachment.")
-                isPreviewUnavailable = true
-            }
+            if presentAttachment(attachment, historyItemId: historyItemId) { return }
+            Task { await recoverAttachment(attachment) }
         } label: {
             TimelineImageThumbnail(image: UserAttachmentThumbnailCache.image(for: attachment))
+                .overlay {
+                    if recoveringAttachmentId == attachment.id {
+                        ProgressView()
+                    }
+                }
         }
         .buttonStyle(.plain)
         .accessibilityLabel(fileName)
     }
 
-    static func workspaceReference(for attachment: CodexImageAttachment, cwd: String?) -> AssistantMarkdownImageReference? {
-        guard let source = attachment.sourceURL, let url = URL(string: source) else { return nil }
-        let path = CodexImageAttachment.isHistoryImageReference(source) ? source : RemoteHostPath.linkDestination(url)
-        guard let path else { return nil }
-        let reference = AssistantMarkdownImageReference(path: path, altText: "", occurrenceIndex: 0)
+    private func presentAttachment(_ attachment: CodexImageAttachment, historyItemId: String?) -> Bool {
+        if let image = AttachmentPreviewImageResolver.resolve(attachment) {
+            preview = .inline(PreviewImagePayload(image: image, title: attachment.displayFileName ?? String(localized: "Image")))
+        } else if let reference = Self.workspaceReference(
+            for: attachment, cwd: currentWorkingDirectory, historyThreadId: threadId, historyItemId: historyItemId
+        ) {
+            preview = .remote(reference)
+        } else {
+            return false
+        }
+        return true
+    }
+
+    private func recoverAttachment(_ attachment: CodexImageAttachment) async {
+        guard recoveringAttachmentId == nil else { return }
+        recoveringAttachmentId = attachment.id
+        defer { recoveringAttachmentId = nil }
+        if codex.isConnected {
+            _ = try? await codex.loadThreadHistoryIfNeeded(threadId: threadId, forceRefresh: true)
+            if let message = codex.messages(for: threadId).first(where: { $0.id == messageId }),
+               let refreshed = message.attachments.first(where: { $0.id == attachment.id }),
+               presentAttachment(refreshed, historyItemId: message.itemId) {
+                return
+            }
+        }
+        previewErrorText = String(localized: "No preview data is available for this attachment.")
+        isPreviewUnavailable = true
+    }
+
+    static func workspaceReference(
+        for attachment: CodexImageAttachment,
+        cwd: String?,
+        historyThreadId: String? = nil,
+        historyItemId: String? = nil
+    ) -> AssistantMarkdownImageReference? {
+        guard let path = attachment.workspaceImagePath else { return nil }
+        let reference = AssistantMarkdownImageReference(
+            path: path, altText: "", occurrenceIndex: 0, historyThreadId: historyThreadId, historyItemId: historyItemId
+        )
         return reference.canPreview(currentWorkingDirectory: cwd) ? reference : nil
     }
 }
 
 @MainActor
 enum AttachmentPreviewImageResolver {
-    // Uses full payload data URL first, then falls back to the cached thumbnail for resilience.
+    // A timeline thumbnail is too small to use as a fullscreen image.
     static func resolve(_ attachment: CodexImageAttachment) -> UIImage? {
         if let payloadDataURL = attachment.payloadDataURL,
            let imageData = decodeImageDataFromDataURL(payloadDataURL),
@@ -128,7 +195,7 @@ enum AttachmentPreviewImageResolver {
             return image
         }
 
-        return UserAttachmentThumbnailCache.image(for: attachment)
+        return nil
     }
 
     private static func decodeImageDataFromDataURL(_ dataURL: String) -> Data? {

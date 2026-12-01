@@ -24,6 +24,7 @@ struct SettingsSubscriptionCard: View {
                 value: subscriptions.hasProAccess ? String(localized: "Active") : String(localized: "Free"),
                 valueColor: subscriptions.hasProAccess ? .green : .secondary
             )
+            .id(SettingsSearchAnchor.subscription)
 
             SettingsButton(subscriptions.hasProAccess ? String(localized: "View Pro Benefits") : String(localized: "Upgrade to Pro")) {
                 onShowPaywall()

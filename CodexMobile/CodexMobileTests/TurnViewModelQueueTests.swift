@@ -44,14 +44,14 @@ final class TurnViewModelQueueTests: XCTestCase {
         ]
         service.requestTransportOverride = { method, params in
             recordedMethods.append(method)
-            XCTFail("sendTurn should queue instead of calling \(method) while the thread is busy")
-            return RPCMessage(id: .string(UUID().uuidString), result: .object([:]), includeJSONRPC: false)
+            XCTAssertEqual(method, "config/read")
+            return Self.followUpConfig("queue")
         }
 
         viewModel.sendTurn(codex: service, threadID: "thread-queue")
         await waitForSendCompletion(viewModel)
 
-        XCTAssertTrue(recordedMethods.isEmpty)
+        XCTAssertEqual(recordedMethods, ["config/read"])
         XCTAssertEqual(viewModel.queuedCount(codex: service, threadID: "thread-queue"), 1)
         XCTAssertTrue(viewModel.input.isEmpty)
         XCTAssertTrue(viewModel.composerMentionedFiles.isEmpty)
@@ -170,15 +170,21 @@ final class TurnViewModelQueueTests: XCTestCase {
         XCTAssertNil(service.lastErrorMessage)
     }
 
-    func testQueuedDraftsPersistAcrossViewModelRecreationForSameThread() {
+    func testQueuedDraftsPersistAcrossViewModelRecreationForSameThread() async {
         let service = makeService()
         service.isConnected = true
         service.runningThreadIDs.insert("thread-queue")
 
+        service.activeTurnIdByThread["thread-queue"] = "turn-live"
+        service.requestTransportOverride = { method, _ in
+            XCTAssertEqual(method, "config/read")
+            return Self.followUpConfig("queue")
+        }
         let firstViewModel = makeViewModel()
         firstViewModel.input = "Message one"
         firstViewModel.sendTurn(codex: service, threadID: "thread-queue")
 
+        await waitForSendCompletion(firstViewModel)
         let secondViewModel = makeViewModel()
         XCTAssertEqual(secondViewModel.queuedCount(codex: service, threadID: "thread-queue"), 1)
         XCTAssertEqual(secondViewModel.queuedCount(codex: service, threadID: "other-thread"), 0)
@@ -249,8 +255,8 @@ final class TurnViewModelQueueTests: XCTestCase {
                 )
             }
 
-            XCTFail("sendTurn should not steer automatically after busy refresh")
-            return RPCMessage(id: .string(UUID().uuidString), result: .object([:]), includeJSONRPC: false)
+            XCTAssertEqual(method, "config/read")
+            return Self.followUpConfig("queue")
         }
 
         let viewModel = makeViewModel()
@@ -259,10 +265,86 @@ final class TurnViewModelQueueTests: XCTestCase {
         viewModel.sendTurn(codex: service, threadID: "thread-queue")
         await waitForSendCompletion(viewModel)
 
-        XCTAssertEqual(recordedMethods, ["thread/read"])
+        XCTAssertEqual(recordedMethods, ["thread/read", "config/read"])
         XCTAssertEqual(viewModel.queuedCount(codex: service, threadID: "thread-queue"), 1)
         XCTAssertEqual(service.queuedTurnDraftsByThread["thread-queue"]?.first?.text, "Follow up now")
         XCTAssertTrue(service.messagesByThread["thread-queue"]?.isEmpty ?? true)
+    }
+
+    func testInlineEditRevertsBeforeSelectedTurnThenSendsOnceAndPreservesDraft() async throws {
+        let service = makeService()
+        let threadID = "thread-edit"
+        service.isConnected = true
+        service.resumedThreadIDs.insert(threadID)
+        service.usesSharedAppServer = true
+        let earlier = CodexMessage(threadId: threadID, role: .user, text: "Earlier", turnId: "keep")
+        let original = CodexMessage(threadId: threadID, role: .user, text: "Original", turnId: "target")
+        let later = CodexMessage(threadId: threadID, role: .assistant, text: "Later", turnId: "later")
+        service.messagesByThread[threadID] = [earlier, original, later]
+        var methods: [String] = []
+        service.requestTransportOverride = { method, params in
+            methods.append(method)
+            if method == "thread/turns/list" {
+                return RPCMessage(id: .integer(1), result: .object(["data": .array([
+                    .object(["id": .string("old"), "status": .string("completed")])
+                ])]))
+            }
+            if method == "thread/revert" {
+                XCTAssertEqual(params?.objectValue?["beforeTurnId"]?.stringValue, "target")
+                return RPCMessage(id: .integer(1), result: .object(["thread": .object(["id": .string(threadID)])]))
+            }
+            XCTAssertEqual(method, "turn/start")
+            XCTAssertEqual(params?.objectValue?["input"]?.arrayValue?.first?.objectValue?["text"]?.stringValue, "Edited")
+            return RPCMessage(id: .integer(1), result: .object(["turnId": .string("edited-turn")]))
+        }
+        let viewModel = makeViewModel()
+        viewModel.input = "Unrelated draft"
+        viewModel.saveLocalDraft(codex: service, threadID: threadID)
+        let subscriptions = SubscriptionService(defaults: try XCTUnwrap(UserDefaults(suiteName: UUID().uuidString)))
+
+        try await viewModel.sendEditedMessage(original, text: "Edited", codex: service, subscriptions: subscriptions)
+
+        XCTAssertEqual(methods, ["thread/turns/list", "thread/revert", "turn/start"])
+        XCTAssertEqual(viewModel.input, "Unrelated draft")
+        XCTAssertEqual(service.composerDraft(for: threadID)?.input, "Unrelated draft")
+        XCTAssertEqual(service.messages(for: threadID).map(\.text), ["Earlier", "Edited"])
+    }
+
+    func testOldRuntimeRollbackIncludesInvisibleTurnsAndRejectsRunningSuffix() {
+        func turn(_ id: String, _ status: String) -> JSONValue {
+            .object(["id": .string(id), "status": .string(status)])
+        }
+        let turns = [turn("earlier", "completed"), turn("selected", "completed"), turn("tool-only", "completed")]
+        XCTAssertEqual(CodexService.rollbackCount(in: turns, before: "selected"), 2)
+        XCTAssertNil(CodexService.rollbackCount(in: turns, before: "missing"))
+        XCTAssertNil(CodexService.rollbackCount(in: turns + [turn("busy", "inProgress")], before: "selected"))
+    }
+
+    func testRejectedEditKeepsLaterHistoryAndDoesNotStartANewTurn() async throws {
+        let service = makeService()
+        service.isConnected = true
+        service.usesSharedAppServer = true
+        let original = CodexMessage(threadId: "edit", role: .user, text: "Original", turnId: "old")
+        let reply = CodexMessage(threadId: "edit", role: .assistant, text: "Reply", turnId: "old")
+        service.messagesByThread["edit"] = [original, reply]
+        service.resumedThreadIDs.insert("edit")
+        var methods: [String] = []
+        service.requestTransportOverride = { method, _ in
+            methods.append(method)
+            if method == "thread/turns/list" {
+                return RPCMessage(id: .integer(1), result: .object(["data": .array([
+                    .object(["id": .string("old"), "status": .string("completed")])
+                ])]))
+            }
+            throw CodexServiceError.rpcError(RPCError(code: -32000, message: "Turn is active"))
+        }
+        do {
+            try await service.prepareHistoryForEditedMessage(original)
+            XCTFail("Expected revert rejection")
+        } catch {
+            XCTAssertEqual(methods, ["thread/turns/list", "thread/revert"])
+            XCTAssertEqual(service.messages(for: "edit"), [original, reply])
+        }
     }
 
     func testSendTurnStoresOnlyConfirmedFileMentionsOnUserMessage() async throws {
@@ -329,6 +411,11 @@ final class TurnViewModelQueueTests: XCTestCase {
         let viewModel = makeViewModel()
         viewModel.isPlanModeArmed = true
         viewModel.input = "Plan the rollout"
+        service.activeTurnIdByThread["thread-queue"] = "turn-live"
+        service.requestTransportOverride = { method, _ in
+            XCTAssertEqual(method, "config/read")
+            return Self.followUpConfig("queue")
+        }
 
         viewModel.sendTurn(codex: service, threadID: "thread-queue")
         await waitForSendCompletion(viewModel)
@@ -363,29 +450,34 @@ final class TurnViewModelQueueTests: XCTestCase {
         XCTAssertEqual(viewModel.queuedCount(codex: service, threadID: "thread-queue"), 0)
     }
 
-    func testSendTurnQueuesWhenBusyEvenIfActiveTurnMappingExists() async {
+    func testSendTurnReadsChangedDesktopPreferenceBeforeEachBusyFollowUp() async {
         let service = makeService()
         service.isConnected = true
         service.runningThreadIDs.insert("thread-queue")
         service.activeTurnIdByThread["thread-queue"] = "turn-live"
 
+        var mode = "queue"
         var recordedMethods: [String] = []
-        service.requestTransportOverride = { method, _ in
+        service.requestTransportOverride = { method, params in
             recordedMethods.append(method)
-            XCTFail("sendTurn should not call \(method) while an active turn exists")
-            return RPCMessage(id: .string(UUID().uuidString), result: .object([:]), includeJSONRPC: false)
+            if method == "config/read" { return Self.followUpConfig(mode) }
+            XCTAssertEqual(method, "turn/steer")
+            XCTAssertEqual(params?.objectValue?["expectedTurnId"]?.stringValue, "turn-live")
+            return RPCMessage(id: .string("steer"), result: .object(["turnId": .string("turn-live")]), includeJSONRPC: false)
         }
 
         let viewModel = makeViewModel()
-        viewModel.input = "Retry as new turn"
-
+        viewModel.input = "Next turn"
         viewModel.sendTurn(codex: service, threadID: "thread-queue")
         await waitForSendCompletion(viewModel)
+        mode = "steer"
+        viewModel.input = "Adjust this turn"
+        viewModel.sendTurn(codex: service, threadID: "thread-queue")
+        await waitForSendCompletion(viewModel)
+        await waitForSteerCompletion(viewModel)
 
-        XCTAssertTrue(recordedMethods.isEmpty)
-        XCTAssertEqual(viewModel.queuedCount(codex: service, threadID: "thread-queue"), 1)
-        XCTAssertEqual(service.queuedTurnDraftsByThread["thread-queue"]?.first?.text, "Retry as new turn")
-        XCTAssertTrue(service.messagesByThread["thread-queue"]?.isEmpty ?? true)
+        XCTAssertEqual(recordedMethods, ["config/read", "config/read", "turn/steer"])
+        XCTAssertEqual(service.queuedTurnDraftsByThread["thread-queue"]?.map(\.text), ["Next turn"])
     }
 
     func testSteerQueuedDraftRemovesOnlySelectedRowAndPreservesOrder() async {
@@ -1451,6 +1543,12 @@ final class TurnViewModelQueueTests: XCTestCase {
         let viewModel = TurnViewModel()
         Self.retainedViewModels.append(viewModel)
         return viewModel
+    }
+
+    private static func followUpConfig(_ mode: String) -> RPCMessage {
+        RPCMessage(id: .string("config"), result: .object([
+            "config": .object(["desktop": .object(["followUpQueueMode": .string(mode)])])
+        ]), includeJSONRPC: false)
     }
 
     private func makeService() -> CodexService {

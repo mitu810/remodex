@@ -80,7 +80,7 @@ struct SlashCommandAutocompletePanel: View {
                                         .foregroundStyle(commandPrimaryStyle(isEnabled: isEnabled))
                                         .lineLimit(1)
 
-                                    Text(commandSubtitle(for: item))
+                                    Text(LocalizedStringKey(commandSubtitle(for: item)))
                                         .font(AppFont.caption2())
                                         .foregroundStyle(.secondary)
                                         .lineLimit(1)
@@ -88,7 +88,7 @@ struct SlashCommandAutocompletePanel: View {
 
                                 Spacer(minLength: 8)
 
-                                Text(item.title)
+                                Text(LocalizedStringKey(item.title))
                                     .font(AppFont.footnote())
                                     .foregroundStyle(.secondary)
                                     .lineLimit(1)
@@ -180,12 +180,12 @@ struct SlashCommandAutocompletePanel: View {
             onSelectReviewTarget(target)
         } label: {
             VStack(alignment: .leading, spacing: 4) {
-                Text(target.title)
+                Text(LocalizedStringKey(target.title))
                     .font(AppFont.subheadline(weight: .semibold))
                     .foregroundStyle(isEnabled ? .primary : .secondary)
                     .lineLimit(1)
 
-                Text(subtitle)
+                Text(LocalizedStringKey(subtitle))
                     .font(AppFont.caption2())
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
@@ -209,12 +209,12 @@ struct SlashCommandAutocompletePanel: View {
                 forkDestinationIcon(for: destination)
 
                 VStack(alignment: .leading, spacing: 4) {
-                    Text(destination.title)
+                    Text(LocalizedStringKey(destination.title))
                         .font(AppFont.subheadline(weight: .semibold))
                         .foregroundStyle(.primary)
                         .lineLimit(1)
 
-                    Text(destination.subtitle)
+                    Text(LocalizedStringKey(destination.subtitle))
                         .font(AppFont.caption2())
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
@@ -282,7 +282,7 @@ struct SlashCommandAutocompletePanel: View {
 
     private var baseBranchSubtitle: String {
         if let resolvedBaseBranchName {
-            return "Diff against \(resolvedBaseBranchName)"
+            return String(localized: "Diff against \(resolvedBaseBranchName)")
         }
 
         if isLoadingGitBranchTargets {
@@ -330,11 +330,11 @@ struct SlashCommandAutocompletePanel: View {
     ) -> some View {
         HStack(spacing: 10) {
             VStack(alignment: .leading, spacing: 3) {
-                Text(title)
+                Text(LocalizedStringKey(title))
                     .font(AppFont.subheadline(weight: .semibold))
                     .foregroundStyle(.primary)
 
-                Text(subtitle)
+                Text(LocalizedStringKey(subtitle))
                     .font(AppFont.caption())
                     .foregroundStyle(.secondary)
             }
@@ -349,7 +349,7 @@ struct SlashCommandAutocompletePanel: View {
                     .background(Color(.secondarySystemFill), in: Circle())
             }
             .buttonStyle(.plain)
-            .accessibilityLabel(closeAccessibilityLabel)
+            .accessibilityLabel(Text(LocalizedStringKey(closeAccessibilityLabel)))
         }
         .padding(.horizontal, 12)
         .padding(.top, 10)

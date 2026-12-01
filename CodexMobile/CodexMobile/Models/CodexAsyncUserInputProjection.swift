@@ -3,9 +3,18 @@ import Foundation
 /// Links reply user items to their original async question item without relying on
 /// a server-side answered flag (which the Codex app-server does not provide).
 nonisolated enum CodexAsyncUserInputProjection {
-    private struct NativeReply {
+    struct NativeReply {
         let itemID: String
         let indexedAnswers: [(index: Int, title: String, answer: String)]
+
+        // The optimistic bubble has readable text. Match a mirrored wire echo using
+        // its question identity before ordinary message text reconciliation.
+        func localResponseID(in messages: [CodexMessage]) -> String? {
+            guard let question = messages.last(where: { $0.role == .assistant && $0.itemId == itemID }),
+                  let input = question.asyncUserInput, let localText = input.responseText,
+                  localText == displayText else { return nil }
+            return input.responseMessageID
+        }
 
         var displayText: String {
             indexedAnswers.sorted { $0.index < $1.index }
@@ -162,7 +171,7 @@ nonisolated enum CodexAsyncUserInputProjection {
         return answers
     }
 
-    private static func nativeReply(from text: String) -> NativeReply? {
+    static func nativeReply(from text: String) -> NativeReply? {
         let start = "<send_user_message_question_reply>\n"
         let end = "\n</send_user_message_question_reply>"
         guard text.hasPrefix(start), text.hasSuffix(end) else { return nil }

@@ -12,6 +12,43 @@ import XCTest
 final class CodexGPTAccountTests: XCTestCase {
     private static var retainedServices: [CodexService] = []
 
+    func testAccountRefreshDiscardsAnEarlierConnectionEvenWhenTheMacReconnects() async {
+        let service = makeService()
+        service.isConnected = true
+        service.gptAccountSnapshot.email = "new@example.com"
+        defer { service.requestTransportOverride = nil }
+
+        service.requestTransportOverride = { _, _ in
+            service.streamRecoveryConnectionGeneration += 1
+            return RPCMessage(id: .string("old-response"), result: .object([
+                "status": .string("authenticated"),
+                "email": .string("previous@example.com"),
+                "bridgeVersion": .string("1.2.3")
+            ]), includeJSONRPC: false)
+        }
+
+        await service.refreshBridgeManagedState()
+        XCTAssertEqual(service.gptAccountSnapshot.email, "new@example.com")
+        XCTAssertNotEqual(service.bridgeInstalledVersion, "1.2.3")
+    }
+
+    func testAccountRefreshDoesNotSendFallbackToANewBridgeEpoch() async {
+        let service = makeService()
+        service.isConnected = true
+        var requests: [String] = []
+        defer { service.requestTransportOverride = nil }
+
+        service.requestTransportOverride = { method, _ in
+            requests.append(method)
+            service.lastAppliedBridgeReplayEpoch = "replacement"
+            throw CodexServiceError.disconnected
+        }
+
+        service.lastAppliedBridgeReplayEpoch = "original"
+        await service.refreshGPTAccountState()
+        XCTAssertEqual(requests, ["account/status/read"])
+    }
+
     func testKnownWindowsBridgeDoesNotUseLegacyMacDisplayWakeFallback() {
         let service = makeService()
         let macDeviceID = "host-\(UUID().uuidString)"

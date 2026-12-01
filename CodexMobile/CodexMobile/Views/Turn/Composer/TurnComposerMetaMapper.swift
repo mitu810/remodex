@@ -127,7 +127,7 @@ enum TurnComposerMetaMapper {
             TurnComposerReasoningDisplayOption(
                 effort: variant.id,
                 title: openCodeVariantTitle(variant),
-                rankOverride: openCodeVariantRank(variant.reasoningEffort ?? variant.id) ?? 100 + index
+                rankOverride: reasoningRank(variant.reasoningEffort ?? variant.id) ?? 100 + index
             )
         }
         .sorted { $0.rank > $1.rank }
@@ -146,8 +146,8 @@ enum TurnComposerMetaMapper {
         return "\(reasoningTitle(for: variant.id)) (\(effortTitle))"
     }
 
-    private static func openCodeVariantRank(_ value: String) -> Int? {
-        switch value.lowercased() {
+    fileprivate static func reasoningRank(_ value: String) -> Int? {
+        switch value.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
         case "none": return 0
         case "minimal": return 1
         case "low": return 2
@@ -155,6 +155,7 @@ enum TurnComposerMetaMapper {
         case "high": return 4
         case "xhigh", "extra_high", "extra-high", "very_high", "very-high": return 5
         case "max": return 6
+        case "ultra": return 7
         default: return nil
         }
     }
@@ -208,6 +209,10 @@ enum TurnComposerMetaMapper {
             return String(localized: "High")
         case "xhigh", "extra_high", "extra-high", "very_high", "very-high":
             return String(localized: "Extra High")
+        case "max":
+            return String(localized: "Max")
+        case "ultra":
+            return String(localized: "Ultra")
         default:
             return normalized.split(separator: "_")
                 .map { $0.capitalized }
@@ -232,18 +237,6 @@ struct TurnComposerReasoningDisplayOption: Identifiable, Equatable {
 
     // Provides deterministic ordering for reasoning rows.
     var rank: Int {
-        if let rankOverride { return rankOverride }
-        switch title {
-        case "Low":
-            return 0
-        case "Medium":
-            return 1
-        case "High":
-            return 2
-        case "Exceptional":
-            return 3
-        default:
-            return 4
-        }
+        rankOverride ?? TurnComposerMetaMapper.reasoningRank(effort) ?? Int.max
     }
 }

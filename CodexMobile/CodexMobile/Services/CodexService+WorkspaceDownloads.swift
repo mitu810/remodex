@@ -6,7 +6,7 @@ nonisolated struct WorkspaceFileDownload {
     let url: URL
 
     private static let extensions: Set<String> = [
-        "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "zip", "7z", "rar", "tar", "gz"
+        "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "zip", "7z", "rar", "tar", "gz", "ipa"
     ]
 
     static func supports(_ path: String) -> Bool {
@@ -42,7 +42,7 @@ enum WorkspaceFileError {
         case "file_not_found", "image_not_found":
             return String(localized: "The file is no longer available on the paired device.")
         case "file_path_not_allowed":
-            return String(localized: "Only files in the current workspace can be viewed.")
+            return String(localized: "Only files in the current workspace or linked in this chat can be opened.")
         case "history_image_unavailable":
             return String(localized: "Reopen the chat to reload this image, then tap it again.")
         default:
@@ -59,15 +59,13 @@ extension CodexService {
     func downloadWorkspaceFile(
         path: String,
         cwd: String?,
+        threadID: String,
         onProgress: (Double) -> Void
     ) async throws -> WorkspaceFileDownload {
         guard let deviceID = secureSession?.macDeviceId else { throw CodexServiceError.disconnected }
-        guard let cwd, !cwd.isEmpty else {
-            throw CodexServiceError.invalidInput(String(localized: "This chat has no workspace folder."))
-        }
 
         var chunk = try await requestWorkspaceFileChunk(
-            path: path, cwd: cwd, deviceID: deviceID, offset: 0, fileVersion: nil
+            path: path, cwd: cwd, threadID: threadID, deviceID: deviceID, offset: 0, fileVersion: nil
         )
         let fileName = chunk.fileName
         let fileVersion = chunk.fileVersion
@@ -96,7 +94,7 @@ extension CodexService {
             onProgress(byteLength == 0 ? 1 : Double(received) / Double(byteLength))
             if received == byteLength { break }
             chunk = try await requestWorkspaceFileChunk(
-                path: path, cwd: cwd, deviceID: deviceID, offset: received, fileVersion: fileVersion
+                path: path, cwd: cwd, threadID: threadID, deviceID: deviceID, offset: received, fileVersion: fileVersion
             )
         }
 
@@ -105,9 +103,10 @@ extension CodexService {
     }
 
     private func requestWorkspaceFileChunk(
-        path: String, cwd: String, deviceID: String, offset: Int, fileVersion: String?
+        path: String, cwd: String?, threadID: String, deviceID: String, offset: Int, fileVersion: String?
     ) async throws -> WorkspaceFileChunk {
-        var params: [String: JSONValue] = ["path": .string(path), "cwd": .string(cwd), "offset": .integer(offset)]
+        var params: [String: JSONValue] = ["path": .string(path), "threadId": .string(threadID), "offset": .integer(offset)]
+        if let cwd { params["cwd"] = .string(cwd) }
         if let fileVersion { params["fileVersion"] = .string(fileVersion) }
         let response: RPCMessage
         do {

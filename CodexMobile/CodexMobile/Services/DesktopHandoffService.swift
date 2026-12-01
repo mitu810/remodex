@@ -132,29 +132,6 @@ final class DesktopHandoffService {
         }
     }
 
-    func updateBridgePackageAndRestart() async throws {
-        do {
-            let response = try await codex.sendRequest(
-                method: "desktop/bridge/updateAndRestart",
-                params: .object([:])
-            )
-            guard let resultObject = response.result?.objectValue,
-                  resultObject["success"]?.boolValue == true else {
-                throw DesktopHandoffError.invalidResponse
-            }
-        } catch let error as CodexServiceError {
-            switch error {
-            case .disconnected:
-                throw DesktopHandoffError.disconnected
-            case .rpcError(let rpcError):
-                let errorCode = rpcError.data?.objectValue?["errorCode"]?.stringValue
-                throw DesktopHandoffError.bridgeError(code: errorCode, message: rpcError.message)
-            default:
-                throw DesktopHandoffError.bridgeError(code: nil, message: error.errorDescription)
-            }
-        }
-    }
-
     // Reuses the existing JSON-RPC bridge channel so display wake follows the same secure pairing path.
     private func sendWakeDisplayRequest(using service: CodexService) async throws {
         do {
@@ -235,6 +212,9 @@ private extension DesktopHandoffError {
         case "unsupported_bridge_update":
             return fallback ?? "Update the Remodex bridge on your device before updating it from iPhone."
         case "bridge_update_failed":
+            if fallback == "fetch failed" || fallback == "The operation was aborted due to timeout" {
+                return String(localized: "The device could not download the release from GitHub. Its services are still running.")
+            }
             return fallback ?? "The device bridge could not update itself."
         default:
             return fallback ?? "Could not continue this chat on the desktop app."

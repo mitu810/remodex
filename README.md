@@ -5,6 +5,7 @@
 # Remodex
 
 [GitHub Releases](https://github.com/mitu810/remodex/releases/latest)
+[中文安装指南](Docs/server-install.zh-CN.md) · [中文项目交接](Docs/handoff.zh-CN.md)
 [![License](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
 [Follow on X](https://x.com/emanueledpt)
 
@@ -12,7 +13,7 @@ Control [Codex](https://openai.com/index/codex/) or [OpenCode](https://opencode.
 
 ## Key App Features
 
-- End-to-end encrypted pairing and chats between your iPhone and Mac
+- End-to-end encrypted pairing and chats between your iPhone and paired computer
 - Fast mode for lower-latency turns
 - Plan mode for structured planning before execution
 - Subagents from iPhone with the `/subagents` command
@@ -22,8 +23,9 @@ Control [Codex](https://openai.com/index/codex/) or [OpenCode](https://opencode.
 - Git actions from your phone, including commit, push, pull, and branch switching
 - Reasoning controls to tune how much thinking Codex uses
 - Access controls with On-Request or Full access
-- Photo attachments from camera or library
-- One-time QR bootstrap with trusted Mac reconnects
+- File attachments from the iOS Files picker, including multi-select and file-only messages (iOS build 181+ and Bridge 4.0.15+)
+- Photo attachments from the camera or library, with full-screen previews for supported chat images
+- One-time QR pairing and trusted reconnects for each computer
 - Native user-level background services: macOS `launchd`, Windows Task Scheduler, Linux `systemd --user`
 - Live streaming on your phone while Codex runs on your Mac
 - Shared thread history with Codex on your Mac
@@ -31,7 +33,7 @@ Control [Codex](https://openai.com/index/codex/) or [OpenCode](https://opencode.
 
 The repo stays local-first and self-host friendly: the iOS app source does not embed a public hosted endpoint, and the transport layer remains inspectable for anyone who wants to run their own setup.
 
-Background services reuse the current user’s Codex credentials and saved pairing. Windows starts at user logon; Linux requires a working systemd user manager. Foreground `remodex run` works without a service manager. Native Windows/Linux device validation is still required; CI covers platform launch and service contracts.
+Background services reuse the current user’s Codex credentials and saved pairing. The default Windows task starts at logon, and Linux uses systemd user services. The [server guide](Docs/server-install.zh-CN.md#安装为后台服务) covers starting Windows and Linux services at boot. Foreground `remodex run` works without a service manager. CI covers platform launch and service contracts. Native Windows and Linux still need device validation.
 
 If you want the public-repo distribution model explained clearly, read [SELF_HOSTING_MODEL.md](SELF_HOSTING_MODEL.md).
 
@@ -41,9 +43,7 @@ If you want the public-repo distribution model explained clearly, read [SELF_HOS
 
 ## Get the App
 
-The app is live on the [App Store](https://apps.apple.com/us/app/remodex-remote-ai-coding/id6760243963).
-
-Build the iOS app from source in Xcode, install your own signed build on-device, then use the in-app onboarding flow to pair by scanning the QR from `remodex up`.
+For this fork, [build the iOS app from source](#building-the-ios-app), install your signed build on your iPhone, then scan the pairing QR inside the app. GitHub Releases provides the host installer and bridge updates.
 
 If you scan the pairing QR with a generic camera or QR reader before installing the app, your device may treat the QR payload as plain text and open a web search instead of pairing.
 
@@ -99,7 +99,7 @@ This repo contains the local bridge, the iOS app target, and their tests:
 - **[Codex desktop app](https://openai.com/index/codex/)** (optional — for viewing threads on your Mac)
 - **A signed Remodex iOS build** installed on your iPhone or iPad before scanning the pairing QR
 - **macOS, Windows, or Linux** for the local bridge; macOS is required for AppleScript desktop refresh
-- **Xcode 16+** (only if building the iOS app from source)
+- **Xcode 26 or newer with the iOS SDK** (for the iOS build)
 
 ## Codex Authentication
 
@@ -132,6 +132,8 @@ Download the server kit from [GitHub Releases](https://github.com/mitu810/remode
 
 For an existing server-kit installation, download the bridge update ZIP and update script to the same folder. Run `node update-remodex-bridge.cjs` as the account that runs the bridge. The updater backs up the bridge, restarts the existing service, and preserves pairing.
 
+In the current iPhone app, open **Settings → Devices & Bridge → Bridge** and tap the **Status** row to check for updates. If the connected service supports in-app updates, use **Update Bridge on Device**.
+
 ## Quick Start
 
 Start the installed bridge on your computer to display a pairing QR code.
@@ -140,8 +142,8 @@ On first connect, open the Remodex app, follow the onboarding flow, then scan th
 
 After that first scan:
 
-- the iPhone saves the Mac as a trusted device
-- the Mac bridge keeps its identity locally
+- the iPhone saves the computer as a trusted device
+- the bridge keeps its identity locally
 - the app tries trusted reconnect automatically on later launches
 - the QR remains available as a recovery path if trust changes or the relay cannot resolve the live session
 
@@ -246,7 +248,6 @@ Prints the installed Remodex CLI version.
 
 ```sh
 remodex --version
-# => 4.0.0
 ```
 
 ### `remodex qr`
@@ -371,6 +372,7 @@ Privacy notes:
 - The transport layer does not see decrypted application payloads after the secure handshake succeeds.
 - A paired iPhone stays trusted across bridge restarts and updates. To pair a different iPhone, run `remodex reset-pairing`, then `remodex up` to display a new QR code.
 - On-device message history is also encrypted at rest on iPhone using a Keychain-backed AES key.
+- Bridge 4.0.6 can preview a desktop image outside the workspace when the local chat record identifies it as a user attachment. If the original has changed or is unavailable, the bridge uses the copy embedded in the chat when available. From Bridge 4.0.7, a file outside the workspace can also be opened when the current chat explicitly references its exact resolved path.
 
 ## SSH Terminal
 
@@ -410,7 +412,7 @@ The bridge also handles local workspace-scoped revert operations for the assista
 
 ## Codex Desktop App Integration
 
-Remodex works with both the Codex CLI and the Codex desktop app (`Codex.app`). Under the hood, the bridge spawns a `codex app-server` process — the same JSON-RPC interface that powers the desktop app and IDE extensions. Conversations are persisted as JSONL rollout files under `~/.codex/sessions`, so threads started from your phone show up in the desktop app too.
+Remodex works with both the Codex CLI and the Codex desktop app (`Codex.app`). By default the bridge spawns a `codex app-server` process. It can also connect to an existing app-server. To continue the same Mac thread from either client, configure Desktop and Bridge to use the same local daemon. The [handoff guide](Docs/handoff.zh-CN.md#2026-11-22--桌面和手机接续同一条会话) describes how to check the endpoint and the process holding the thread’s write lock. Conversations are persisted as JSONL rollout files under `~/.codex/sessions`, so threads started from your phone show up in the desktop app too.
 
 What is live today:
 
@@ -452,7 +454,7 @@ cd CodexMobile
 open CodexMobile.xcodeproj
 ```
 
-Build and run on a physical device or simulator with Xcode. The app uses SwiftUI and the current project target is iOS 18.6.
+The app deployment target is iOS 18.6. In Xcode, select the `CodexMobile` scheme, configure your own signing team for the app and widget, and run on your iPhone. See [iOS app setup](CONTRIBUTING.md#ios-app-setup) for signing and local IPA handling.
 
 ## Contributing
 
@@ -467,7 +469,7 @@ Not for Remodex itself. You need Codex CLI set up and working independently.
 Native Windows and Linux use the same Codex forwarding, approvals, Git and encrypted pairing as macOS. Windows uses a current-user scheduled task; Linux uses a systemd user service. WSL is not required. AppleScript refresh and the advertised desktop handoff capability remain macOS features; existing IPC mirroring is attempted when a compatible local bus is available. Real Windows/Linux end-to-end device validation remains pending.
 
 **What happens if I close the terminal?**
-`up` starts the bridge in the background using the platform’s user service. `run` stays in the foreground and stops when its terminal closes. Windows requires the user to remain logged in; Linux logout behavior depends on user-manager configuration. The separately started local relay must also remain running.
+`up` starts the bridge in the background using the platform’s user service. `run` stops when its terminal closes. A Windows task configured with the user’s password and a boot trigger, or a Linux user service with lingering enabled, can keep running outside a login session. Run the separately managed relay as a service for the same behavior.
 
 **How do I force a fresh QR pairing?**
 Run `remodex reset-pairing`, then start the bridge again with `remodex up`. You should only need this when you intentionally want to replace the paired iPhone or wipe the remembered pairing.

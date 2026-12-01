@@ -15,6 +15,13 @@ struct SettingsAboutCard: View {
             title: String(localized: "About"),
             footer: String(localized: "Chats are end-to-end encrypted between your iPhone and paired device.")
         ) {
+            SettingsValueRow(
+                title: String(localized: "App Version"),
+                value: AppEnvironment.appVersionSummary(),
+                usesMonospacedValue: true
+            )
+            .id(SettingsSearchAnchor.appVersion)
+
             Button {
                 HapticFeedback.shared.triggerImpactFeedback(style: .light)
                 onShowHowItWorks()
@@ -23,6 +30,7 @@ struct SettingsAboutCard: View {
                     RemodexIcon.image(systemName: "info.circle")
                 }
             }
+            .id(SettingsSearchAnchor.help)
 
             Button {
                 HapticFeedback.shared.triggerImpactFeedback(style: .light)
@@ -38,6 +46,7 @@ struct SettingsAboutCard: View {
                         .frame(width: 16, height: 16)
                 }
             }
+            .id(SettingsSearchAnchor.support)
 
             Button {
                 HapticFeedback.shared.triggerImpactFeedback(style: .light)
@@ -47,6 +56,7 @@ struct SettingsAboutCard: View {
                     RemodexIcon.image(systemName: "hand.raised")
                 }
             }
+            .id(SettingsSearchAnchor.privacy)
 
             Button {
                 HapticFeedback.shared.triggerImpactFeedback(style: .light)
@@ -56,6 +66,7 @@ struct SettingsAboutCard: View {
                     RemodexIcon.image(systemName: "doc.text")
                 }
             }
+            .id(SettingsSearchAnchor.terms)
         }
     }
 }
@@ -63,6 +74,7 @@ struct SettingsAboutCard: View {
 struct SettingsTrustedComputerCard: View {
     let presentation: CodexTrustedPairPresentation
     let connectionStatusLabel: String
+    let isConnected: Bool
     let onEditName: () -> Void
 
     var body: some View {
@@ -109,7 +121,7 @@ struct SettingsTrustedComputerCard: View {
             HStack(spacing: 8) {
                 SettingsStatusPill(
                     label: connectionStatusLabel,
-                    tint: connectionStatusLabel == "Connected" ? .green : .secondary
+                    tint: isConnected ? .green : .secondary
                 )
 
                 if let title = compactTitle {

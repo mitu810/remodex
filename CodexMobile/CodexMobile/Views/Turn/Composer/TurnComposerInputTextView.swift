@@ -11,6 +11,7 @@ struct TurnComposerInputTextView: UIViewRepresentable {
     // Shared with the SwiftUI placeholder so empty and typed text start on the same baseline.
     static let textContainerInset = UIEdgeInsets(top: 3, left: 0, bottom: 5, right: 0)
 
+    @Environment(\.keepsComposerKeyboardForUsage) private var keepsComposerKeyboardForUsage
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @AppStorage(AppFont.Size.storageKey) private var appFontSize: AppFont.Size = .standard
     @AppStorage(UserBubbleColor.storageKey)
@@ -62,6 +63,7 @@ struct TurnComposerInputTextView: UIViewRepresentable {
     }
 
     func updateUIView(_ uiView: TurnComposerPasteInterceptingTextView, context: Context) {
+        uiView.keepsKeyboardForUsage = keepsComposerKeyboardForUsage && isEditable
         let nextFont = composerUIFont()
         let currentFont = uiView.font
         let fontChanged = currentFont?.fontName != nextFont.fontName
@@ -366,6 +368,10 @@ struct TurnComposerInputTextView: UIViewRepresentable {
             ]
         }
 
+        func textViewShouldEndEditing(_ textView: UITextView) -> Bool {
+            (textView as? TurnComposerPasteInterceptingTextView)?.keepsKeyboardForUsage != true
+        }
+
         func textViewDidBeginEditing(_ textView: UITextView) {
             // UIKit can send focus callbacks while SwiftUI is updating the representable.
             DispatchQueue.main.async { [weak self] in
@@ -377,7 +383,7 @@ struct TurnComposerInputTextView: UIViewRepresentable {
         func textViewDidEndEditing(_ textView: UITextView) {
             // Defer binding writes out of UIKit's edit transaction to avoid AttributeGraph cycles.
             DispatchQueue.main.async { [weak self] in
-                guard let self, self.isFocused.wrappedValue else { return }
+                guard let self, !textView.isFirstResponder, self.isFocused.wrappedValue else { return }
                 self.isFocused.wrappedValue = false
             }
         }
@@ -568,6 +574,35 @@ final class TurnComposerPasteInterceptingTextView: UITextView {
     var onPasteImageData: (([Data]) -> Void)?
     var runtimeState: TurnComposerRuntimeState?
     var runtimeActions: TurnComposerRuntimeActions?
+
+    // A system capture can hide the keyboard while the text view still owns focus.
+    var keepsKeyboardForUsage = false {
+        didSet {
+            guard keepsKeyboardForUsage != oldValue else { return }
+            let center = NotificationCenter.default
+            for name in [UIApplication.userDidTakeScreenshotNotification, UIResponder.keyboardDidHideNotification,
+                         UIWindow.didBecomeKeyNotification, UIApplication.didBecomeActiveNotification] {
+                if keepsKeyboardForUsage {
+                    center.addObserver(self, selector: #selector(checkEditingKeyboard), name: name, object: nil)
+                } else {
+                    center.removeObserver(self, name: name, object: nil)
+                }
+            }
+        }
+    }
+
+    @objc private func checkEditingKeyboard() {
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.keepsKeyboardForUsage, self.isEditable,
+                  let window = self.window, window.isKeyWindow,
+                  window.windowScene?.activationState == .foregroundActive else { return }
+            if !self.isFirstResponder {
+                self.becomeFirstResponder()
+            } else if window.keyboardLayoutGuide.layoutFrame.height <= window.safeAreaInsets.bottom + 1 {
+                self.reloadInputViews()
+            }
+        }
+    }
 
     override init(frame: CGRect, textContainer: NSTextContainer?) {
         super.init(frame: frame, textContainer: textContainer)

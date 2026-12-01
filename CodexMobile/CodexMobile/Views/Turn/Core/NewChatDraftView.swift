@@ -131,6 +131,7 @@ struct NewChatDraftView: View {
         .safeAreaInset(edge: .bottom, spacing: 0) {
             composer
         }
+        .modifier(ComposerUsagePopoverHost(threadID: draftThread.id, isInputFocused: $isInputFocused))
         .navigationTitle("New thread")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
@@ -321,8 +322,8 @@ struct NewChatDraftView: View {
                 message: message,
                 text: message.text,
                 actionText: message.text,
-                isRetryAvailable: false,
-                onRetryUserMessage: { _ in }
+                canEditUserMessage: false,
+                onSendEditedMessage: { _, _ in }
             )
             .padding(.horizontal, draftTimelineHorizontalPadding)
             .padding(.top, 12)

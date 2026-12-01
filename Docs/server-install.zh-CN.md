@@ -4,6 +4,8 @@
 
 在每台要连接的电脑上分别安装。以下域名是示例，请替换为该电脑自己的可达地址。
 
+首次安装从 [GitHub Releases](https://github.com/mitu810/remodex/releases/latest) 下载 `remodex-server-kit.zip`。已有安装只更新 bridge 时，直接看[升级已有安装](#升级已有安装)。iPhone 使用自行签名的 App，安装方法见 [iOS 构建与签名](../CONTRIBUTING.md#ios-app-setup)。
+
 | 电脑 | 要运行的程序 | 配对入口示例 |
 | --- | --- | --- |
 | macOS | 本机 relay + 本机 bridge | `wss://mac.example.com/relay` |
@@ -20,7 +22,7 @@
 
 ## 安装为后台服务
 
-Windows 和 Linux 都将 relay 和 bridge 设为开机自启。配置完成后可以关闭安装终端，电脑停在登录界面时也可以连接。示例 relay 监听 `127.0.0.1:9000`。需要外网连接时，先配置 [HTTPS 入口](#https-入口)。仅在受信任的局域网使用时，也可将 relay 绑定到电脑的局域网 IP，并把防火墙入站限制在该网段。
+Windows 和 Linux 按下面的步骤配置开机自启，macOS 使用随用户登录启动的 LaunchAgent。配置完成后可以关闭安装终端。示例 relay 监听 `127.0.0.1:9000`。需要外网连接时，先配置 [HTTPS 入口](#https-入口)。仅在受信任的局域网使用时，也可将 relay 绑定到电脑的局域网 IP，并把防火墙入站限制在该网段。
 
 ### Windows
 
@@ -58,6 +60,8 @@ sudo loginctl enable-linger "$(id -un)"
 
 运行 `mkdir -p "${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"`。把下面的内容保存到该目录下的 `remodex-relay.service`。用 `command -v node` 查看 Node.js 的绝对路径，并按实际情况替换 `ExecStart` 中的两个路径。
 
+如果是以 root 安装到 `/root/remodex-server-kit`，服务文件通常放在 `/root/.config/systemd/user`，`ExecStart` 的第二个路径改为 `/root/remodex-server-kit/relay/server.js`。Node.js 路径以 root 运行 `command -v node` 的结果为准。
+
 ```ini
 [Unit]
 Description=Remodex relay
@@ -80,6 +84,8 @@ systemctl --user enable --now remodex-relay.service
 curl -fsS http://127.0.0.1:9000/health
 ```
 
+若服务报 `203/EXEC`，检查 `ExecStart` 的第一个路径是否确实存在且可执行。若本机健康检查返回代理错误，用 `curl --noproxy '*' -fsS http://127.0.0.1:9000/health` 直接检查 relay。
+
 如果使用 WSS，接着配置并启动 [HTTPS 入口](#https-入口)。随后用这台电脑的 relay 地址安装 bridge，并在 iPhone 扫描显示的二维码。安装命令会自动启用 `remodex-bridge.service`。
 
 ```sh
@@ -91,7 +97,36 @@ loginctl show-user "$(id -un)" --property=Linger
 
 ### macOS
 
-使用 `launchd` 管理现有的 relay 和 bridge。安装包的 bridge 默认注册为用户 LaunchAgent，随该用户登录启动。已有 relay 和 HTTPS LaunchAgent 时，沿用原有配置。
+使用 `launchd` 管理 relay 和 bridge。已有 relay LaunchAgent 时，先验证它的 `/health`，再从安装 bridge 开始。首次配置 relay，先运行 `node setup-server.cjs install relay` 和 `mkdir -p "$HOME/Library/LaunchAgents"`。将以下内容保存为 `~/Library/LaunchAgents/com.remodex.relay.plist`，按 `command -v node` 和安装目录替换两个绝对路径。
+
+```xml
+<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0">
+<dict>
+    <key>Label</key><string>com.remodex.relay</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/path/to/node</string>
+        <string>/path/to/remodex-server-kit/relay/server.js</string>
+    </array>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>RELAY_BIND_HOST</key><string>127.0.0.1</string>
+        <key>PORT</key><string>9000</string>
+    </dict>
+    <key>RunAtLoad</key><true/>
+    <key>KeepAlive</key><true/>
+</dict>
+</plist>
+```
+
+```sh
+plutil -lint "$HOME/Library/LaunchAgents/com.remodex.relay.plist"
+launchctl bootstrap "gui/$(id -u)" "$HOME/Library/LaunchAgents/com.remodex.relay.plist"
+curl -fsS http://127.0.0.1:9000/health
+```
+
+安装包的 bridge 默认注册为用户 LaunchAgent。用手机可达的 relay 地址替换下列示例。
 
 ```sh
 node setup-server.cjs install bridge
@@ -103,10 +138,10 @@ node setup-server.cjs bridge 'wss://mac.example.com/relay'
 电脑上的 bridge 和 iPhone 都需要能访问配对二维码中的地址。WSS 用自定义端口时，地址里也要写明端口。添加其他电脑时，从 iPhone 侧栏进入 **连接 → 添加连接**。如果系统找不到 Codex，可在安装 bridge 前将 `REMODEX_CODEX_COMMAND` 设为原生 Codex 可执行文件的绝对路径。
 
 - 查看 bridge 状态和日志路径，运行 `node phodex-bridge/bin/remodex.js status`。
-- Windows 通过任务计划程序管理运行状态。Linux 可用 `systemctl --user restart remodex-relay.service remodex-bridge.service` 重启，并用 `journalctl --user -u remodex-relay.service -n 50` 查看 relay 日志。
-- 重启电脑后，在登录前用 iPhone 打开原入口的 `/health`，确认返回 `{"ok":true}`，再从 Remodex 打开已配对的设备。
-
 - 从 4.0.10 起，在安装目录运行 `node phodex-bridge/bin/remodex.js qr` 即可显示当前二维码、短码和完整的 `RMX1:` 配对码，Bridge 会继续运行。如果手机已经忘记这台设备，在「使用配对码」中粘贴整行 `RMX1:`，即可使用正确的 Relay 地址。二维码或配对码过期后，运行 `node phodex-bridge/bin/remodex.js qr --refresh`，Bridge 会重启并等 Relay 连接成功后输出新邀请。
+- `/health` 是浏览器健康检查入口。`/relay` 用于配对和 WebSocket 连接，直接打开它时返回 `Not found` 属于正常情况。
+- Windows 通过任务计划程序管理运行状态。Linux 可用 `systemctl --user restart remodex-relay.service remodex-bridge.service` 重启，并用 `journalctl --user -u remodex-relay.service -n 50` 查看 relay 日志。
+- 重启电脑后，按对应平台的启动条件检查。在 iPhone 打开原入口的 `/health`，确认返回 `{"ok":true}`，再从 Remodex 打开已配对的设备。
 
 ## 升级已有安装
 
@@ -116,17 +151,29 @@ node setup-server.cjs bridge 'wss://mac.example.com/relay'
 
 Linux 和 Windows 从 4.0.8 或更早版本升级后，需要重启一次已注册的 Bridge 服务，以加载新版更新管理进程。Linux 可以用运行 Bridge 的账号执行 `systemctl --user restart remodex-bridge.service`。在命令行使用新版更新脚本时，可加 `--with-relay` 同时更新同一套安装里的两个组件。
 
-从 [本仓库 GitHub Releases](https://github.com/mitu810/remodex/releases/latest) 下载 `remodex-bridge-update.zip` 和 `update-remodex-bridge.cjs`。把两个文件放在同一个目录中，无需解压 ZIP。用原来运行 bridge 的账号进入该目录，然后执行 `node update-remodex-bridge.cjs`。Windows、Linux 和 macOS 使用同一组文件。脚本会备份旧 bridge，沿用已有服务配置并重启 bridge。已重新连接的 iPhone 可以继续使用已保存的配对。首次接入 GitHub 更新也可使用这个脚本。
+### 仅更新 bridge
 
-Windows、Linux 和 macOS 的服务端安装包支持从 iPhone 的 **设置 → 桥接** 发起更新。Windows 和 Linux 若仍在使用 4.0.1 或更早的版本，先在电脑上运行一次本页的更新脚本，将 bridge 升级到 4.0.2 或更新版本。后续更新可从 iPhone 发起。更新时连接会短暂中断，原有 Windows 计划任务、Linux systemd 用户服务和开机自启配置会保留。
+在 iPhone 连接目标电脑后，进入 **设置 → 设备与桥接 → 桥接服务**，点 **状态** 行检查更新，再点 **更新设备上的桥接服务**。更新时连接会短暂中断，重连后可以继续用已有配对。等该设备上的 Codex 任务结束后再更新。
 
-Windows 和 Linux 使用同一个服务端 ZIP。已配对的电脑可以沿用原安装目录和 relay 地址。
+若 App 未显示更新按钮，或 Windows、Linux 仍在使用 4.0.1 或更早的版本，从 [本仓库 GitHub Releases](https://github.com/mitu810/remodex/releases/latest) 下载同一版本的 `remodex-bridge-update.zip` 和 `update-remodex-bridge.cjs`。将两个文件放在同一个目录中，保留 ZIP 原样。用运行 bridge 的账号进入该目录，执行 `node update-remodex-bridge.cjs`。Windows、Linux 和 macOS 使用同一组文件。脚本会备份旧 bridge，沿用已有服务配置并重启 bridge。
 
-1. 等正在运行的 Codex 任务结束。Windows 在任务计划程序里停止两个任务。Linux 运行 `systemctl --user stop remodex-bridge.service remodex-relay.service`。若还在使用旧版临时启动方式，先停止旧进程以释放监听端口。
+### 更新整个服务端安装包
+
+需要更新 relay 时，使用 `remodex-server-kit.zip`。三平台共用同一个 ZIP。已配对的电脑可以沿用原安装目录和 relay 地址。
+
+1. 等正在运行的 Codex 任务结束。Windows 在任务计划程序里停止两个任务。Linux 运行 `systemctl --user stop remodex-bridge.service remodex-relay.service`。macOS 先运行 `node phodex-bridge/bin/remodex.js stop`，再用 `launchctl bootout` 卸载当前 relay LaunchAgent。若还在使用旧版临时启动方式，先停止旧进程以释放监听端口。
 2. 把新版 ZIP 解压到临时目录，再将里面 `remodex-server-kit` 的内容复制到原安装目录。保留用户主目录里的 `.remodex`、`.codex` 和现有 HTTPS 配置。
 3. 在原安装目录依次运行 `node setup-server.cjs install relay` 和 `node setup-server.cjs install bridge`。
-4. 沿用原来的监听地址和端口。Windows 在任务计划程序里先启动 relay，再启动 bridge，保留已配置的开机触发器。Linux 运行 `systemctl --user start remodex-relay.service remodex-bridge.service`。尚未配置开机自启的电脑按对应平台章节完成设置。
+4. 沿用原来的监听地址和端口。Windows 在任务计划程序里先启动 relay，再启动 bridge，保留已配置的开机触发器。Linux 运行 `systemctl --user start remodex-relay.service remodex-bridge.service`。macOS 用现有 relay plist 重新 `bootstrap` 后，执行 `node phodex-bridge/bin/remodex.js start`。尚未配置自动启动的电脑按对应平台章节完成设置。
 5. 检查原 relay 地址的 `/health` 返回 `{"ok":true}`，再用原配对在 iPhone 上重连。
+
+## 图片和文件预览
+
+电脑发到会话里的图片需要 bridge **4.0.6** 和支持会话附件的 iOS App。桥接会在对应会话核对附件；如果原图已移动、被替换或超过单次读取限制，会尝试用会话里保存的副本。从 Bridge 4.0.7 起，普通文件可以从当前工作区打开。对于工作区外的文件，Bridge 会核对当前会话是否明确引用该文件，并检查引用路径与实际路径一致。
+
+## 从手机发送文件
+
+需要 iOS 构建 181 或更新版本，以及目标电脑上的 Bridge 4.0.15 或更新版本。在会话输入框点 **＋ → 添加文件**，从系统「文件」选择一个或多个普通文件。上传完成后可以直接发送，也可以先写说明再发送。原件保存在配对电脑的 `$CODEX_HOME/attachments/` 下，未设置 `CODEX_HOME` 时使用 `~/.codex/attachments/`。若手机提示更新 Bridge，检查当前配对电脑的桥接已安装版本。
 
 ## HTTPS 入口
 

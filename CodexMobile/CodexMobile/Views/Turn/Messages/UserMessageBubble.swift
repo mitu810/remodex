@@ -9,8 +9,13 @@ import UIKit
 
 struct UserMessageBubble: View {
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.openURL) private var openURL
     @AppStorage(AppFont.Size.storageKey) private var appFontSize: AppFont.Size = .standard
     @AppStorage(UserBubbleColor.storageKey) private var userBubbleColorRawValue = UserBubbleColor.defaultStoredRawValue
+    @State private var editText: String?
+    @State private var editError: String?
+    @State private var isSubmittingEdit = false
+    @FocusState private var editFocused: Bool
     private static let bubbleCornerRadius: CGFloat = 22
     private static let darkColoredBubbleOpacity = 0.4
     private static let lightColoredBubbleOpacity = 0.1
@@ -19,17 +24,104 @@ struct UserMessageBubble: View {
     let text: String
     let actionText: String
     var isProgressiveTextWindow: Bool = false
-    let isRetryAvailable: Bool
-    let onRetryUserMessage: (String) -> Void
+    let canEditUserMessage: Bool
+    let onSendEditedMessage: (CodexMessage, String) async throws -> Void
     var currentWorkingDirectory: String? = nil
 
     var body: some View {
+        if editText != nil {
+            UserBubbleTrailingColumn {
+                VStack(alignment: .leading, spacing: 12) {
+                    TextField("Edit message", text: Binding(
+                        get: { editText ?? "" },
+                        set: { editText = $0 }
+                    ), axis: .vertical)
+                    .font(AppFont.body())
+                    .lineLimit(2...10)
+                    .focused($editFocused)
+                    .disabled(isSubmittingEdit)
+                    if message.deliveryState == .confirmed {
+                        Text("Sending replaces this message and the conversation after it.")
+                            .font(AppFont.caption())
+                            .foregroundStyle(.secondary)
+                    }
+                    if let editError {
+                        Text(editError)
+                            .font(AppFont.caption())
+                            .foregroundStyle(.red)
+                    }
+                    HStack {
+                        Spacer()
+                        Button("Cancel") { editText = nil }
+                            .buttonStyle(.bordered)
+                            .disabled(isSubmittingEdit)
+                        Button("Send", action: submitEdit)
+                            .buttonStyle(.borderedProminent)
+                            .disabled(isSubmittingEdit || !canEditUserMessage
+                                || (editText ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    }
+                }
+                .padding(14)
+                .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: Self.bubbleCornerRadius))
+                .onAppear { editFocused = true }
+            }
+        } else {
+            messageContent
+        }
+    }
+
+    private func submitEdit() {
+        guard !isSubmittingEdit, canEditUserMessage, let editText else { return }
+        isSubmittingEdit = true
+        editError = nil
+        Task { @MainActor in
+            defer { isSubmittingEdit = false }
+            do {
+                try await onSendEditedMessage(message, editText)
+                self.editText = nil
+            } catch {
+                editError = error.localizedDescription
+            }
+        }
+    }
+
+    private var messageContent: some View {
         let _ = appFontSize
         let bubbleColor = selectedUserBubbleColor
-        let renderModel = UserBubbleRenderModelCache.model(for: message, text: text)
-        UserBubbleTrailingColumn {
+        let envelope = CodexUserFileEnvelope(text)
+        let renderModel = UserBubbleRenderModelCache.model(for: message, text: envelope.text)
+        let attachedNames = Set(message.attachments.compactMap(\.displayFileName))
+        var remainingImages = message.attachments.count
+        let files = envelope.files.filter { file in
+            if file.includesImage, remainingImages > 0 {
+                remainingImages -= 1
+                return false
+            }
+            return !attachedNames.contains(file.name)
+        }
+        return UserBubbleTrailingColumn {
             if !message.attachments.isEmpty {
-                UserAttachmentStrip(attachments: message.attachments, currentWorkingDirectory: currentWorkingDirectory)
+                UserAttachmentStrip(
+                    attachments: message.attachments,
+                    threadId: message.threadId,
+                    messageId: message.id,
+                    historyItemId: message.itemId,
+                    currentWorkingDirectory: currentWorkingDirectory
+                )
+            }
+            ForEach(Array(files.enumerated()), id: \.offset) { _, file in
+                Button {
+                    if let link = file.link { openURL(link) }
+                } label: {
+                    Label(file.name, systemImage: "doc")
+                        .font(AppFont.subheadline())
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(Color(.secondarySystemFill), in: RoundedRectangle(cornerRadius: 9))
+                }
+                .buttonStyle(.plain)
             }
 
             if !renderModel.chips.isEmpty {
@@ -60,24 +152,26 @@ struct UserMessageBubble: View {
 
     private func userMessageMenu() -> UIMenu {
         var actions: [UIMenuElement] = []
+        let visibleActionText = CodexUserFileEnvelope(actionText).text
 
-        if !actionText.isEmpty {
+        if !visibleActionText.isEmpty {
             actions.append(UIAction(
                 title: "Copy",
                 image: RemodexIcon.menuUIImage(systemName: "doc.on.doc")
             ) { _ in
                 HapticFeedback.shared.triggerImpactFeedback(style: .light)
-                UIPasteboard.general.string = actionText
+                UIPasteboard.general.string = visibleActionText
             })
         }
 
-        if isRetryAvailable, !actionText.isEmpty {
+        if canEditUserMessage, message.hasEditableHistoryBoundary {
             actions.append(UIAction(
-                title: "Retry",
-                image: RemodexIcon.menuUIImage(systemName: "arrow.clockwise")
+                title: String(localized: "Edit message"),
+                image: RemodexIcon.menuUIImage(systemName: "pencil")
             ) { _ in
                 HapticFeedback.shared.triggerImpactFeedback(style: .light)
-                onRetryUserMessage(actionText)
+                editError = nil
+                editText = message.editableUserText
             })
         }
 
@@ -603,8 +697,8 @@ private struct UserBubblePreviewCatalog: View {
             ),
             text: text,
             actionText: actionText,
-            isRetryAvailable: false,
-            onRetryUserMessage: { _ in }
+            canEditUserMessage: false,
+            onSendEditedMessage: { _, _ in }
         )
         .defaultAppStorage(previewDefaults(for: bubbleColor))
     }
@@ -626,4 +720,21 @@ private struct UserBubblePreviewCatalog: View {
 
 #Preview("User Bubble — Inline Skills") {
     UserBubblePreviewCatalog()
+}
+
+private extension CodexMessage {
+    var hasEditableHistoryBoundary: Bool {
+        if deliveryState == .failed && turnId == nil { return true }
+        guard deliveryState == .confirmed, let turnId, !turnId.isEmpty else { return false }
+        return !CodexSyntheticIdentifiers.isBridgeMintedTurnID(turnId) && !CodexSyntheticIdentifiers.isProjectedDesktopTurnID(turnId)
+    }
+
+    // History can store a structured mention as a chip without its typed token.
+    var editableUserText: String {
+        let text = CodexUserFileEnvelope(self.text).text
+        let missingSkills = skillMentions.filter { !TurnViewModel.containsBoundedSkillToken(named: $0, in: text) }
+        let missingPlugins = pluginMentions.filter { CodexService.removeBoundedMentionToken("@\($0)", from: text) == text }
+        let tokens = missingSkills.map { "$" + $0 } + missingPlugins.map { "@" + $0 }
+        return ([text] + tokens).filter { !$0.isEmpty }.joined(separator: " ")
+    }
 }

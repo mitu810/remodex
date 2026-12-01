@@ -4,6 +4,7 @@ const os = require("node:os");
 const path = require("node:path");
 const { execFileSync } = require("node:child_process");
 const test = require("node:test");
+const { sliceSwiftBetween } = require("./helpers/swift-slice");
 
 test("completed assistant image cards remain visible beside the final answer", {
   skip: process.platform !== "darwin" ? "requires the macOS Swift compiler" : false,
@@ -17,8 +18,8 @@ test("completed assistant image cards remain visible beside the final answer", {
   // views that share this source file. The projection itself is compiled whole.
   const source = fs.readFileSync(path.join(messages, "CommandExecutionViews.swift"), "utf8");
   const parser = path.join(directory, "ImageReferences.swift");
-  fs.writeFileSync(parser, "import Foundation\n" + source.slice(
-    source.indexOf("struct CommandOutputImageReference:"), source.indexOf("// MARK: - Card Body")
+  fs.writeFileSync(parser, "import Foundation\n" + sliceSwiftBetween(
+    source, "struct CommandOutputImageReference:", "// MARK: - Card Body", "CommandOutputImageReference"
   ));
   const binary = path.join(directory, "timeline-images");
   execFileSync("xcrun", ["swiftc", "-parse-as-library",

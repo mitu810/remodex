@@ -16,6 +16,7 @@ extension CodexService {
     private static let retryableRelayCloseCodeRawValues: Set<UInt16> = [4002, 4003]
     private static let explicitRelayDropCloseCodeRawValues: Set<UInt16> = [4004]
     private static let maxTrustedReconnectFailures = 3
+    private static let initializeTimeoutMessage = "Connection timed out while waiting for the paired device to initialize Codex."
     private static let connectionBootstrapRequestTimeoutNanoseconds: UInt64 = 12_000_000_000
     private static let planModeProbeTimeoutNanoseconds: UInt64 = 5_000_000_000
     private static let runtimeReadinessRetryDelays: [UInt64] = [
@@ -46,19 +47,61 @@ extension CodexService {
         role: String? = nil,
         performInitialSync: Bool = true
     ) async throws {
+        try Task.checkCancellation()
         guard !isConnecting else {
             lastErrorMessage = "Connection already in progress"
             throw CodexServiceError.invalidInput("Connection already in progress")
         }
 
-        isConnecting = true
-        defer { isConnecting = false }
+        let attemptID = UUID()
+        try await withTaskCancellationHandler {
+            try Task.checkCancellation()
+            try await withCheckedThrowingContinuation { completion in
+                isConnecting = true
+                let task = Task { @MainActor in
+                    do {
+                        try await self.performConnectionAttempt(
+                            serverURL: serverURL, token: token, role: role, performInitialSync: performInitialSync
+                        )
+                        self.finishConnectionAttempt(attemptID, result: .success(()))
+                    } catch {
+                        self.finishConnectionAttempt(attemptID, result: .failure(error))
+                    }
+                }
+                // The system may never finish a write on a half-open socket. Bound the whole
+                // bootstrap, including secure control and initialized writes between RPC timeouts.
+                let deadline = Task { @MainActor [weak self] in
+                    try? await Task.sleep(for: .seconds(75))
+                    guard !Task.isCancelled, let self, self.connectionAttempt?.id == attemptID else { return }
+                    self.handleReceiveError(NWError.posix(.ETIMEDOUT))
+                }
+                connectionAttempt = CodexConnectionAttempt(id: attemptID, task: task, deadline: deadline, completion: completion)
+            }
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                guard let self, self.connectionAttempt?.id == attemptID else { return }
+                await self.disconnect(preserveReconnectIntent: self.shouldAutoReconnectOnForeground)
+            }
+        }
+    }
 
+    private func finishConnectionAttempt(_ id: UUID, result: Result<Void, Error>) {
+        guard let attempt = connectionAttempt, attempt.id == id else { return }
+        connectionAttempt = nil
+        attempt.deadline.cancel()
+        isConnecting = false
+        attempt.completion.resume(with: result)
+    }
+
+    private func performConnectionAttempt(serverURL: String, token: String, role: String?, performInitialSync: Bool) async throws {
+        try Task.checkCancellation()
         await prepareForConnectionAttempt(preserveReconnectIntent: true)
+        try Task.checkCancellation()
 
         let normalizedServerURL = serverURL.trimmingCharacters(in: .whitespacesAndNewlines)
         let url = try validateConnectionURL(normalizedServerURL)
         try await requestLocalNetworkAuthorizationIfNeeded(for: url)
+        try Task.checkCancellation()
         let serverIdentity = canonicalServerIdentity(for: url)
         if let previousIdentity = connectedServerIdentity, previousIdentity != serverIdentity {
             resetThreadRuntimeStateForServerSwitch()
@@ -70,6 +113,7 @@ extension CodexService {
         do {
             transport = try await establishWebSocketConnection(url: url, token: trimmedToken, role: role)
         } catch {
+            try Task.checkCancellation()
             let friendlyMessage = userFacingConnectError(
                 error: error,
                 attemptedURL: normalizedServerURL,
@@ -83,6 +127,19 @@ extension CodexService {
                 lastErrorMessage = friendlyMessage
             }
             throw CodexServiceError.invalidInput(friendlyMessage)
+        }
+        // A switch can retire this attempt after the opener returns but before this
+        // actor adopts its socket. Close that socket without touching the new peer.
+        if Task.isCancelled {
+            switch transport {
+            case .network(let connection), .manualTCP(let connection):
+                connection.stateUpdateHandler = nil
+                connection.cancel()
+            case .urlSession(let session, let task):
+                task.cancel(with: .goingAway, reason: nil)
+                session.invalidateAndCancel()
+            }
+            throw CancellationError()
         }
         switch transport {
         case .network(let connection):
@@ -105,10 +162,12 @@ extension CodexService {
 
         do {
             try await performSecureHandshake()
+            try Task.checkCancellation()
 
             isConnected = true
             lastErrorMessage = nil
             try await initializeSession()
+            try Task.checkCancellation()
             flushPendingReplayDiscontinuityHistoryRefresh()
             shouldAutoReconnectOnForeground = false
             connectionRecoveryState = .idle
@@ -135,14 +194,24 @@ extension CodexService {
                 await self?.syncBridgeKeepMacAwakePreferenceIfNeeded()
             }
         } catch {
+            // The switch that cancelled this attempt owns the replacement transport.
+            if Task.isCancelled { throw CancellationError() }
+            let shouldContinueTrustedRecovery = shouldAutoReconnectOnForeground
+                && secureConnectionState != .rePairRequired && secureConnectionState != .updateRequired
+                && (isRecoverableTransientConnectionError(error)
+                    || isBenignBackgroundDisconnect(error)
+                    || isRetryableSavedSessionConnectError(error))
             let shouldResetSavedSession = recordTrustedReconnectFailureIfNeeded(
                 isTrustedReconnectAttempt: isTrustedReconnectAttempt
             )
             presentConnectionErrorIfNeeded(error)
             // Keep foreground auto-recovery armed across internal reconnect failures.
-            await disconnect(preserveReconnectIntent: shouldAutoReconnectOnForeground)
+            disconnectTransport(preserveReconnectIntent: shouldAutoReconnectOnForeground)
             if shouldResetSavedSession {
                 recoverTrustedReconnectCandidate()
+                if shouldContinueTrustedRecovery, hasTrustedMacReconnectCandidate {
+                    shouldAutoReconnectOnForeground = true
+                }
             }
             throw error
         }
@@ -150,12 +219,27 @@ extension CodexService {
 
     // Closes the socket and fails any in-flight requests.
     func disconnect(preserveReconnectIntent: Bool = false) async {
+        disconnectImmediately(preserveReconnectIntent: preserveReconnectIntent)
+    }
+
+    // A user selection releases the old socket and its waiting caller in the same actor turn.
+    func disconnectImmediately(preserveReconnectIntent: Bool = false) {
+        let attempt = connectionAttempt
+        attempt?.task.cancel()
+        disconnectTransport(preserveReconnectIntent: preserveReconnectIntent)
+        if let attempt {
+            finishConnectionAttempt(attempt.id, result: .failure(CancellationError()))
+        } else {
+            isConnecting = false
+        }
+    }
+
+    private func disconnectTransport(preserveReconnectIntent: Bool) {
         cancelCurrentSocketConnection()
 
         isConnected = false
         cancelRuntimeSettingsUpdates()
         isInitialized = false
-        isLoadingThreads = false
         isLoadingModels = false
         pendingRuntimeOptionRefresh = false
         runtimeOptionRefreshTask?.cancel()
@@ -200,11 +284,15 @@ extension CodexService {
         supportsTurnCollaborationMode = false
         hasResolvedRateLimitsSnapshot = false
         bridgeInstalledVersion = nil
+        relayInstalledVersion = nil
+        managedRelayInstalledVersion = nil
+        relayCanInstallRelease = false
         latestBridgePackageVersion = nil
         bridgeCanInstallRelease = false
         clearConnectionSyncState()
         clearHydrationCaches()
         resumedThreadIDs.removeAll()
+        desktopOwnedResumeThreadIDs.removeAll()
         resetSecureTransportState()
         cancelTrustedSessionResolve()
 
@@ -297,13 +385,18 @@ extension CodexService {
             return
         }
 
+        let wasCurrent = normalizedCurrentTrustedMacDeviceId == targetDeviceId
+        if wasCurrent {
+            // Finish the outgoing transport under its original storage and key namespace.
+            if isConnected || isConnecting || connectionAttempt != nil {
+                disconnectImmediately()
+            }
+            cancelTrustedSessionResolve()
+        }
         trustedMacRegistry.records.removeValue(forKey: targetDeviceId)
         forgetManagedCredentialStatus(for: targetDeviceId)
         SecureStore.writeCodable(trustedMacRegistry, for: CodexSecureKeys.trustedMacRegistry)
 
-        if normalizedCurrentTrustedMacDeviceId == targetDeviceId {
-            setCurrentTrustedMacDeviceId(nil)
-        }
         if normalizedLastTrustedMacDeviceId == targetDeviceId {
             SecureStore.deleteValue(for: CodexSecureKeys.lastTrustedMacDeviceId)
             lastTrustedMacDeviceId = nil
@@ -312,24 +405,43 @@ extension CodexService {
             clearPreviousTrustedMacDeviceId()
         }
 
+        if wasCurrent {
+            if let fallback = fallbackTrustedMacDeviceId(), let device = trustedMacRecord(for: fallback) {
+                selectSavedRelayPairing(for: device)
+            } else {
+                setCurrentTrustedMacDeviceId(nil)
+            }
+        }
         if normalizedRelayMacDeviceId == targetDeviceId {
             clearSavedRelaySession()
-        } else {
-            resetSecureTransportState()
         }
+        guard wasCurrent else {
+            return
+        }
+
+        lastErrorMessage = nil
+        connectionRecoveryState = .idle
+        clearTransientConnectionPrompts()
+        restoreTrustedPairPresentationState()
+        clearInMemoryMacScopedState()
+        if let fallbackDeviceId = normalizedCurrentTrustedMacDeviceId {
+            loadMacScopedDefaultsState(for: fallbackDeviceId)
+            loadLocalState(for: fallbackDeviceId)
+        }
+        shouldAutoReconnectOnForeground = hasReconnectCandidate
     }
 
     // Gives the UI one stable "forget pair" action whether reconnect comes from a trusted record
     // or only from the last saved relay session.
     func forgetReconnectCandidate() {
-        if let normalizedRelayMacDeviceId,
-           trustedMacRegistry.records[normalizedRelayMacDeviceId] != nil {
-            forgetTrustedMac(deviceId: normalizedRelayMacDeviceId)
+        if normalizedCurrentTrustedMacDeviceId != nil {
+            forgetTrustedMac()
             return
         }
 
-        if normalizedCurrentTrustedMacDeviceId != nil {
-            forgetTrustedMac()
+        if let normalizedRelayMacDeviceId,
+           trustedMacRegistry.records[normalizedRelayMacDeviceId] != nil {
+            forgetTrustedMac(deviceId: normalizedRelayMacDeviceId)
             return
         }
 
@@ -359,8 +471,10 @@ extension CodexService {
                 method: "initialize",
                 params: modernParams,
                 timeoutNanoseconds: Self.connectionBootstrapRequestTimeoutNanoseconds,
-                timeoutMessage: "Connection timed out while reconnecting. Try again."
+                timeoutMessage: Self.initializeTimeoutMessage
             )
+            try Task.checkCancellation()
+            usesSharedAppServer = initializeResponse.result?.objectValue?["remodexSharedAppServer"]?.boolValue == true
             supportsRuntimeSettingsSync = initializeResponse.result?.objectValue?["remodexRuntimeSettingsVersion"]?.intValue == 2
             learnTurnPaginationSupportFromInitializeResponse(initializeResponse)
             // A successful modern initialize means the runtime accepted the experimental
@@ -370,6 +484,7 @@ extension CodexService {
             debugRuntimeLog("initialize success experimentalApi=true")
             shouldProbePlanCollaborationMode = true
         } catch {
+            try Task.checkCancellation()
             if let incompatibleAppVersionError = incompatibleBridgeAppVersionError(from: error) {
                 throw incompatibleAppVersionError
             }
@@ -386,8 +501,10 @@ extension CodexService {
                     method: "initialize",
                     params: legacyParams,
                     timeoutNanoseconds: Self.connectionBootstrapRequestTimeoutNanoseconds,
-                    timeoutMessage: "Connection timed out while reconnecting. Try again."
+                    timeoutMessage: Self.initializeTimeoutMessage
                 )
+                try Task.checkCancellation()
+                usesSharedAppServer = initializeResponse.result?.objectValue?["remodexSharedAppServer"]?.boolValue == true
                 supportsRuntimeSettingsSync = initializeResponse.result?.objectValue?["remodexRuntimeSettingsVersion"]?.intValue == 2
                 learnTurnPaginationSupportFromInitializeResponse(initializeResponse)
             } catch {
@@ -401,6 +518,7 @@ extension CodexService {
         }
 
         try await sendNotification(method: "initialized", params: nil)
+        try Task.checkCancellation()
         isInitialized = true
         resumePendingRuntimeSettingsUpdates()
         if shouldProbePlanCollaborationMode {
@@ -501,6 +619,10 @@ extension CodexService {
             return
         }
 
+        // Release the connect caller even if an outstanding network write never calls back.
+        // A superseded worker cannot complete (or disconnect) a replacement attempt.
+        let interrupted = connectionAttempt
+        interrupted?.task.cancel()
         cancelCurrentSocketConnection()
 
         cancelRuntimeSettingsUpdates()
@@ -529,7 +651,11 @@ extension CodexService {
         // Thread resumes are transport-scoped; a fresh socket must be allowed to
         // issue `thread/resume` again for desktop-origin threads after recovery.
         resumedThreadIDs.removeAll()
+        desktopOwnedResumeThreadIDs.removeAll()
         failAllPendingRequests(with: error)
+        if let interrupted {
+            finishConnectionAttempt(interrupted.id, result: .failure(error))
+        }
     }
 }
 
@@ -557,10 +683,15 @@ extension CodexService {
     // Paint chats first; runtime metadata is useful composer chrome but must
     // never block thread sync on bridges where model/list is slow.
     func performPostConnectSyncPass(preferredThreadId: String? = nil) async {
+        let generation = streamRecoveryConnectionGeneration
+        guard isCurrentSyncConnection(generation) else { return }
         await syncThreadsList()
+        guard isCurrentSyncConnection(generation) else { return }
         retryUnsyncedThreadRenames()
         flushPendingReplayDiscontinuityHistoryRefresh()
-        if await routePendingNotificationOpenIfPossible(refreshIfNeeded: false) {
+        let openedNotification = await routePendingNotificationOpenIfPossible(refreshIfNeeded: false)
+        guard isCurrentSyncConnection(generation) else { return }
+        if openedNotification {
             scheduleCompleteThreadListHydration()
             scheduleRuntimeOptionRefresh()
             scheduleThreadGoalHydration()
@@ -577,6 +708,7 @@ extension CodexService {
                 threadId: threadId,
                 shouldForceResume: true
             )
+            guard isCurrentSyncConnection(generation) else { return }
             if catchupOutcome.isRunning {
                 if !catchupOutcome.didRunForcedResume {
                     requestImmediateActiveThreadSync(threadId: threadId)
@@ -605,16 +737,18 @@ extension CodexService {
 
     // Repaints sidebar goal badges off the critical reconnect path.
     private func scheduleThreadGoalHydration() {
+        let generation = streamRecoveryConnectionGeneration
         Task { @MainActor [weak self] in
-            guard let self, self.isConnected else { return }
+            guard let self, self.isCurrentSyncConnection(generation) else { return }
             await self.hydrateThreadGoalsSnapshot()
         }
     }
 
     // Refreshes capped sidebar metadata without keeping initial reconnect in the loading state.
     private func scheduleCompleteThreadListHydration() {
+        let generation = streamRecoveryConnectionGeneration
         Task { @MainActor [weak self] in
-            guard let self, self.isConnected, self.isInitialized, !self.isLoadingThreads else {
+            guard let self, self.isCurrentSyncConnection(generation), !self.isLoadingThreads else {
                 return
             }
 
@@ -727,15 +861,17 @@ extension CodexService {
         pendingNotificationOpenThreadID = nil
         clearTransientConnectionPrompts()
         endBackgroundRunGraceTask(reason: "server-switch")
-        shouldAutoReconnectOnForeground = false
-        connectionRecoveryState = .idle
         supportsStructuredSkillInput = true
         supportsStructuredMentionInput = true
         supportsTurnCollaborationMode = false
         bridgeInstalledVersion = nil
+        relayInstalledVersion = nil
+        managedRelayInstalledVersion = nil
+        relayCanInstallRelease = false
         latestBridgePackageVersion = nil
         bridgeCanInstallRelease = false
         resumedThreadIDs.removeAll()
+        desktopOwnedResumeThreadIDs.removeAll()
         clearHydrationCaches()
         resetSecureTransportState()
     }
@@ -750,6 +886,12 @@ extension CodexService {
     // Removes the current socket reference before reconnect/teardown logic mutates shared state.
     private func cancelCurrentSocketConnection() {
         stopWebSocketKeepAliveLoop()
+        bridgeUpdateRecoveryDeadline = nil
+        bridgeRecoveryProbeTask?.cancel()
+        bridgeRecoveryProbeTask = nil
+        let openingConnection = openingWebSocketConnection
+        openingWebSocketConnection = nil
+        openingConnection?.cancel()
 
         if let connection = webSocketConnection {
             connection.stateUpdateHandler = nil
@@ -774,7 +916,9 @@ extension CodexService {
 
     // Drops sync work tied to the old transport so reconnect starts from a clean baseline.
     private func clearConnectionSyncState() {
+        composerSuggestions.removeAll()
         streamRecoveryConnectionGeneration += 1
+        isLoadingThreads = false
         invalidateCompletionPushRegistration(preservingRemoteOwnership: true)
         isBootstrappingConnectionSync = false
         stopSyncLoop()
@@ -804,7 +948,7 @@ extension CodexService {
             return
         }
 
-        await disconnect(preserveReconnectIntent: preserveReconnectIntent)
+        disconnectTransport(preserveReconnectIntent: preserveReconnectIntent)
     }
 
     // Identifies reconnects that should reuse a previously trusted Mac instead of going through QR bootstrap.
@@ -1079,14 +1223,18 @@ extension CodexService {
     }
 
     func isRecoverableTransientConnectionError(_ error: Error) -> Bool {
+        if let secureError = error as? CodexSecureTransportError, case .timedOut = secureError {
+            return true
+        }
         if let serviceError = error as? CodexServiceError {
+            if case .disconnected = serviceError { return true }
             if case .invalidInput(let message) = serviceError {
                 return message.localizedCaseInsensitiveContains("timed out")
             }
         }
 
         let recoverablePOSIXErrors: Set<POSIXErrorCode> = [
-            .ETIMEDOUT, .ENETDOWN, .ENETUNREACH, .EHOSTUNREACH, .ENETRESET, .ECONNRESET, .EPIPE,
+            .ETIMEDOUT, .ENETDOWN, .ENETUNREACH, .EHOSTUNREACH, .ENETRESET, .ECONNRESET, .ECONNREFUSED, .EPIPE,
         ]
         if let nwError = error as? NWError, case .posix(let code) = nwError {
             return recoverablePOSIXErrors.contains(code)
@@ -1094,8 +1242,11 @@ extension CodexService {
 
         let nsError = error as NSError
         if nsError.domain == NSURLErrorDomain {
-            return [NSURLErrorTimedOut, NSURLErrorNetworkConnectionLost, NSURLErrorNotConnectedToInternet]
-                .contains(nsError.code)
+            return [
+                NSURLErrorTimedOut, NSURLErrorNetworkConnectionLost, NSURLErrorNotConnectedToInternet,
+                NSURLErrorCannotFindHost, NSURLErrorCannotConnectToHost, NSURLErrorDNSLookupFailed,
+                NSURLErrorResourceUnavailable,
+            ].contains(nsError.code)
         }
         return nsError.domain == NSPOSIXErrorDomain
             && recoverablePOSIXErrors.contains { Int($0.rawValue) == nsError.code }
@@ -1157,7 +1308,19 @@ extension CodexService {
         lastErrorMessage = message
     }
 
+    private func connectionStageTimeoutMessage(_ error: Error) -> String? {
+        if let secureError = error as? CodexSecureTransportError, case .timedOut(let message) = secureError {
+            return message
+        }
+        if let serviceError = error as? CodexServiceError, case .invalidInput(let message) = serviceError,
+           message == Self.initializeTimeoutMessage {
+            return String(localized: "Secure connection established. The paired device did not respond to Codex initialization.")
+        }
+        return nil
+    }
+
     func recoveryStatusMessage(for error: Error) -> String {
+        if let message = connectionStageTimeoutMessage(error) { return message }
         if isRetryableSavedSessionConnectError(error) {
             return "Reconnecting..."
         }
@@ -1168,6 +1331,7 @@ extension CodexService {
     }
 
     func userFacingConnectFailureMessage(_ error: Error) -> String {
+        if let message = connectionStageTimeoutMessage(error) { return message }
         if let retryableSessionUnavailableMessage = retryableSessionUnavailableMessage(forConnectError: error) {
             return retryableSessionUnavailableMessage
         }
@@ -1271,7 +1435,7 @@ extension CodexService {
             return nil
         }
 
-        return "Trying to reach your saved device. Remodex will keep retrying. If you restarted the bridge on that device, scan the new QR code."
+        return String(localized: "Trying to reach your paired device. Remodex will keep retrying.")
     }
 
     func retryableSessionUnavailableMessage(forConnectError error: Error) -> String? {
@@ -1279,7 +1443,7 @@ extension CodexService {
             return nil
         }
 
-        return "Trying to reach your saved device. Remodex will keep retrying. If you restarted the bridge on that device, scan the new QR code."
+        return String(localized: "Trying to reach your paired device. Remodex will keep retrying.")
     }
 
     // Surfaces relay-enforced drops that keep the pairing valid but lost the current send.

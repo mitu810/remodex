@@ -108,30 +108,108 @@ enum TurnTimelinePendingAssistantState {
 @MainActor
 final class TurnTimelineNativeScrollController {
     private weak var scrollView: UIScrollView?
-    private(set) var historyAnchorOrigin: HistoryAnchorOrigin?
+    private let historyMarkers = NSMapTable<NSString, TurnTimelineHistoryMarkerView>.strongToWeakObjects()
+    private var historyPosition: [ReadingPosition] = []
+    private var historyRestoreTask: Task<Void, Never>?
 
-    nonisolated struct HistoryAnchorOrigin: Equatable, Sendable {
+    private struct ReadingPosition {
         let itemID: String
-        let y: CGFloat
+        let viewportY: CGFloat
     }
 
     func attach(_ scrollView: UIScrollView) {
+        if self.scrollView !== scrollView {
+            cancelHistoryRestore()
+        }
         self.scrollView = scrollView
     }
 
-    func recordHistoryAnchorOrigin(_ origin: HistoryAnchorOrigin) {
-        historyAnchorOrigin = origin
+    func registerHistoryMarker(_ marker: TurnTimelineHistoryMarkerView) {
+        historyMarkers.setObject(marker, forKey: marker.itemID as NSString)
     }
 
-    func restoreAfterPrepending(from previous: HistoryAnchorOrigin, to current: HistoryAnchorOrigin) {
-        guard let scrollView, previous.itemID == current.itemID else { return }
+    func unregisterHistoryMarker(_ marker: TurnTimelineHistoryMarkerView) {
+        let key = marker.itemID as NSString
+        if historyMarkers.object(forKey: key) === marker {
+            historyMarkers.removeObject(forKey: key)
+        }
+    }
+
+    @discardableResult
+    func captureHistoryPosition() -> Bool {
+        cancelHistoryRestore()
+        guard let scrollView else { return false }
+        let contentRange = verticalScrollRange(in: scrollView)
+        // Capture the resting viewport, independent of how far the pull stretched it.
+        let restingOffset = min(max(scrollView.contentOffset.y, contentRange.lowerBound), contentRange.upperBound)
+        let inset = scrollView.adjustedContentInset
+        let visibleTop = restingOffset + inset.top
+        let visibleBottom = restingOffset + scrollView.bounds.height - inset.bottom
+        let visibleMarkers = historyMarkers.objectEnumerator()?.allObjects.compactMap { object
+            -> (marker: TurnTimelineHistoryMarkerView, frame: CGRect)? in
+            guard let marker = object as? TurnTimelineHistoryMarkerView,
+                  let frame = historyFrame(of: marker, in: scrollView),
+                  frame.maxY > visibleTop, frame.minY < visibleBottom else { return nil }
+            return (marker, frame)
+        } ?? []
+
+        historyPosition = visibleMarkers.sorted { first, second in
+            if first.marker.priority != second.marker.priority {
+                return first.marker.priority < second.marker.priority
+            }
+            return max(first.frame.minY, visibleTop) < max(second.frame.minY, visibleTop)
+        }.map { ReadingPosition(itemID: $0.marker.itemID, viewportY: $0.frame.minY - restingOffset) }
+        return !historyPosition.isEmpty
+    }
+
+    func restoreHistoryPositionAfterLayout() {
+        guard historyRestoreTask == nil, !historyPosition.isEmpty else { return }
+        historyRestoreTask = Task { @MainActor [weak self] in
+            // The SwiftUI update can lay out the same row more than once while
+            // inserting the page. Every pass uses the original viewport position.
+            await Task.yield()
+            for pass in 0..<4 {
+                if pass > 0 { try? await Task.sleep(for: .milliseconds(16)) }
+                guard let self, !Task.isCancelled else { return }
+                applyHistoryPosition()
+            }
+            self?.cancelHistoryRestore()
+        }
+    }
+
+    func cancelHistoryRestore() {
+        historyRestoreTask?.cancel()
+        historyRestoreTask = nil
+        historyPosition = []
+    }
+
+    private func applyHistoryPosition() {
+        guard let scrollView else { return }
+        scrollView.layoutIfNeeded()
+        for position in historyPosition {
+            guard let marker = historyMarkers.object(forKey: position.itemID as NSString),
+                  let frame = historyFrame(of: marker, in: scrollView) else { continue }
+            let range = verticalScrollRange(in: scrollView)
+            let target = min(max(frame.minY - position.viewportY, range.lowerBound), range.upperBound)
+            if abs(scrollView.contentOffset.y - target) > 0.5 {
+                cancelUserMomentum()
+                scrollView.setContentOffset(CGPoint(x: scrollView.contentOffset.x, y: target), animated: false)
+            }
+            return
+        }
+    }
+
+    private func historyFrame(of marker: TurnTimelineHistoryMarkerView, in scrollView: UIScrollView) -> CGRect? {
+        guard marker.window != nil, marker.isDescendant(of: scrollView), marker.bounds.height > 0 else { return nil }
+        // Both captures use the scroll view's native content coordinate space.
+        return marker.convert(marker.bounds, to: scrollView)
+    }
+
+    private func verticalScrollRange(in scrollView: UIScrollView) -> ClosedRange<CGFloat> {
         let minimumY = -scrollView.adjustedContentInset.top
         let maximumY = max(minimumY, scrollView.contentSize.height
             - scrollView.bounds.height + scrollView.adjustedContentInset.bottom)
-        let shiftedY = max(minimumY, scrollView.contentOffset.y) + current.y - previous.y
-        let targetY = min(max(shiftedY, minimumY), maximumY)
-        guard abs(scrollView.contentOffset.y - targetY) > 0.5 else { return }
-        scrollView.setContentOffset(CGPoint(x: scrollView.contentOffset.x, y: targetY), animated: false)
+        return minimumY...maximumY
     }
 
     func cancelUserMomentum() {
@@ -146,6 +224,45 @@ final class TurnTimelineNativeScrollController {
         scrollView.panGestureRecognizer.isEnabled = false
         scrollView.panGestureRecognizer.isEnabled = true
         scrollView.setContentOffset(currentOffset, animated: false)
+    }
+}
+
+struct TurnTimelineHistoryMarker: UIViewRepresentable {
+    let itemID: String
+    let priority: Int
+    let controller: TurnTimelineNativeScrollController
+
+    func makeUIView(context: Context) -> TurnTimelineHistoryMarkerView {
+        let view = TurnTimelineHistoryMarkerView(itemID: itemID, priority: priority, controller: controller)
+        controller.registerHistoryMarker(view)
+        return view
+    }
+
+    func updateUIView(_ view: TurnTimelineHistoryMarkerView, context: Context) {
+        view.priority = priority
+    }
+
+    static func dismantleUIView(_ view: TurnTimelineHistoryMarkerView, coordinator: ()) {
+        view.controller?.unregisterHistoryMarker(view)
+    }
+}
+
+final class TurnTimelineHistoryMarkerView: UIView {
+    let itemID: String
+    var priority: Int
+    weak var controller: TurnTimelineNativeScrollController?
+
+    init(itemID: String, priority: Int, controller: TurnTimelineNativeScrollController) {
+        self.itemID = itemID
+        self.priority = priority
+        self.controller = controller
+        super.init(frame: .zero)
+        isUserInteractionEnabled = false
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
     }
 }
 
@@ -201,10 +318,10 @@ final class VerticalScrollAxisGuardView: UIView {
         scrollView.showsHorizontalScrollIndicator = false
         scrollView.isDirectionalLockEnabled = true
 
-        contentOffsetObservation = scrollView.observe(\.contentOffset, options: [.new]) { [weak self] _, _ in
+        contentOffsetObservation = scrollView.observe(\.contentOffset, options: []) { [weak self] _, _ in
             self?.clampHorizontalOffset()
         }
-        boundsObservation = scrollView.observe(\.bounds, options: [.new]) { [weak self] _, _ in
+        boundsObservation = scrollView.observe(\.bounds, options: []) { [weak self] _, _ in
             self?.clampHorizontalOffset()
         }
         clampHorizontalOffset()

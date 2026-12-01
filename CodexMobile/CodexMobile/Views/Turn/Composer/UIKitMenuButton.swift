@@ -37,13 +37,16 @@ import UIKit
 struct UIKitMenuButton<Label: View>: View {
     private let menu: () -> UIMenu
     private let onWillPresent: (() -> Void)?
+    private let elementOrder: UIContextMenuConfiguration.ElementOrder
     private let label: Label
 
     init(
+        elementOrder: UIContextMenuConfiguration.ElementOrder = .automatic,
         @ViewBuilder label: () -> Label,
         onWillPresent: (() -> Void)? = nil,
         menu: @escaping () -> UIMenu
     ) {
+        self.elementOrder = elementOrder
         self.label = label()
         self.menu = menu
         self.onWillPresent = onWillPresent
@@ -52,7 +55,7 @@ struct UIKitMenuButton<Label: View>: View {
     var body: some View {
         label
             .overlay {
-                UIKitMenuButtonBacker(menu: menu, onWillPresent: onWillPresent)
+                UIKitMenuButtonBacker(menu: menu, onWillPresent: onWillPresent, elementOrder: elementOrder)
             }
             // Promote the label + backer pair to a single accessibility element
             // with the button trait so VoiceOver reads the label text and can
@@ -69,6 +72,8 @@ private struct UIKitMenuButtonBacker: UIViewControllerRepresentable {
     let menu: () -> UIMenu
     let onWillPresent: (() -> Void)?
 
+    let elementOrder: UIContextMenuConfiguration.ElementOrder
+
     func makeCoordinator() -> Coordinator {
         Coordinator(menu: menu, onWillPresent: onWillPresent)
     }
@@ -76,6 +81,7 @@ private struct UIKitMenuButtonBacker: UIViewControllerRepresentable {
     func makeUIViewController(context: Context) -> MenuButtonHostController {
         let controller = MenuButtonHostController()
         let button = controller.button
+        button.preferredMenuElementOrder = elementOrder
 
         let coordinator = context.coordinator
         button.menu = UIMenu(children: [

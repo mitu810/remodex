@@ -50,11 +50,21 @@ enum RemodexDisplayIslandConversationState: String, Sendable {
 }
 
 struct RemodexDisplayIslandConversation: Codable, Hashable, Identifiable, Sendable {
+    struct Preview: Codable, Hashable, Sendable {
+        enum Source: String, Codable, Sendable {
+            case reasoning, response
+        }
+
+        let source: Source
+        let text: String
+    }
+
     let id: String
     let title: String
     let detail: String
     let state: String
     var runningStartedAt: Date?
+    var preview: Preview?
 
     var resolvedState: RemodexDisplayIslandConversationState? {
         RemodexDisplayIslandConversationState(rawValue: state)
@@ -75,11 +85,20 @@ struct RemodexDisplayIslandAttributes: ActivityAttributes {
         var completedConversations: [RemodexDisplayIslandConversation]
         var failedConversations: [RemodexDisplayIslandConversation]
         var updatedAt: Date
+        var runningConversationCount: Int? = nil
+
+        var prioritizedConversations: [RemodexDisplayIslandConversation] {
+            failedConversations + completedConversations
+                + runningConversations.filter { $0.resolvedState == .finishing }
+                + runningConversations.filter { $0.resolvedState != .finishing }
+        }
+
+        var visibleRunningCount: Int {
+            runningConversationCount ?? runningConversations.count
+        }
 
         var primaryThreadURL: URL? {
-            runningConversations.first?.threadURL
-                ?? failedConversations.first?.threadURL
-                ?? completedConversations.first?.threadURL
+            prioritizedConversations.first?.threadURL
         }
     }
 

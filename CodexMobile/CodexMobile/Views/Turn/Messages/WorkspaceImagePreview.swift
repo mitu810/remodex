@@ -41,9 +41,10 @@ struct AssistantWorkspaceImagePreviewRequest: Identifiable {
 struct WorkspaceFilePreviewRequest: Identifiable, Equatable {
     let path: String
     let currentWorkingDirectory: String?
+    let threadID: String
 
     var id: String {
-        "\(currentWorkingDirectory ?? "")|\(path)"
+        "\(threadID)|\(currentWorkingDirectory ?? "")|\(path)"
     }
 }
 
@@ -183,11 +184,12 @@ private struct WorkspacePreviewRetryButton: View {
 struct AssistantMarkdownImagePreviewButton: View {
     let reference: AssistantMarkdownImageReference
     let currentWorkingDirectory: String?
+    var thumbnail: UIImage? = nil
+    var prefersOriginal = false
 
     @Environment(CodexService.self) private var codex
     @State private var previewRequest: AssistantWorkspaceImagePreviewRequest?
     @State private var loadedPreview: PreviewImagePayload?
-    @State private var didAttemptAutoPreviewLoad = false
 
     var body: some View {
         Button {
@@ -195,10 +197,10 @@ struct AssistantMarkdownImagePreviewButton: View {
             previewRequest = AssistantWorkspaceImagePreviewRequest(
                 reference: reference,
                 currentWorkingDirectory: currentWorkingDirectory,
-                initialPayload: loadedPreview
+                initialPayload: prefersOriginal ? nil : loadedPreview
             )
         } label: {
-            TimelineImageThumbnail(image: loadedPreview?.image, side: 96)
+            TimelineImageThumbnail(image: loadedPreview?.image ?? thumbnail, side: 96)
         }
         .buttonStyle(.plain)
         .accessibilityLabel(reference.fileName.isEmpty ? reference.displayTitle : reference.fileName)
@@ -210,6 +212,7 @@ struct AssistantMarkdownImagePreviewButton: View {
                 reference: request.reference,
                 currentWorkingDirectory: request.currentWorkingDirectory,
                 initialPayload: request.initialPayload,
+                prefersOriginal: prefersOriginal,
                 onDismiss: { previewRequest = nil }
             )
         }
@@ -217,17 +220,14 @@ struct AssistantMarkdownImagePreviewButton: View {
 
     @MainActor
     private func loadPreviewAfterChatSettlesIfNeeded() async {
-        guard codex.connectionPhase == .connected,
-              loadedPreview == nil, !didAttemptAutoPreviewLoad else {
+        guard codex.connectionPhase == .connected, loadedPreview == nil, thumbnail == nil else {
             return
         }
 
         do {
             // Give post-connect UI reconciliation a beat before starting image reads.
             try await Task.sleep(nanoseconds: 300_000_000)
-            guard codex.connectionPhase == .connected,
-                  loadedPreview == nil, !didAttemptAutoPreviewLoad else { return }
-            didAttemptAutoPreviewLoad = true
+            guard codex.connectionPhase == .connected, loadedPreview == nil else { return }
             loadedPreview = try await AssistantWorkspaceImagePreviewLoader.load(
                 reference: reference,
                 currentWorkingDirectory: currentWorkingDirectory,
@@ -268,7 +268,7 @@ struct WorkspaceLinkedFilePreviewScreen: View {
                         Task { await loadPreview(force: true) }
                     })
                 case .text(let file):
-                    WorkspaceTextFileViewerScreen(file: file, onDismiss: onDismiss, onReload: {
+                    WorkspaceTextFileViewerScreen(file: file, request: request, onDismiss: onDismiss, onReload: {
                         Task { await loadPreview(force: true) }
                     })
                 case .download(let reason):
@@ -387,13 +387,15 @@ struct WorkspaceLinkedFilePreviewScreen: View {
         let imageReference = AssistantMarkdownImageReference(
             path: request.path,
             altText: fileName,
-            occurrenceIndex: 0
+            occurrenceIndex: 0,
+            historyThreadId: request.threadID
         )
         return try await AssistantWorkspaceImagePreviewLoader.load(
             reference: imageReference,
             currentWorkingDirectory: request.currentWorkingDirectory,
             codex: codex,
-            force: force
+            force: force,
+            chatFileLink: true
         )
     }
 
@@ -401,7 +403,9 @@ struct WorkspaceLinkedFilePreviewScreen: View {
     private func loadSVGPayload() async throws -> WorkspaceSVGFilePreviewPayload {
         let result = try await codex.readWorkspaceImage(
             path: request.path,
-            cwd: request.currentWorkingDirectory
+            cwd: request.currentWorkingDirectory,
+            historyThreadId: request.threadID,
+            chatFileLink: true
         )
         guard let data = result.data,
               let source = String(data: data, encoding: .utf8) else {
@@ -418,7 +422,8 @@ struct WorkspaceLinkedFilePreviewScreen: View {
     private func loadTextPayload() async throws -> WorkspaceTextFileReadResult {
         try await codex.readWorkspaceTextFile(
             path: request.path,
-            cwd: request.currentWorkingDirectory
+            cwd: request.currentWorkingDirectory,
+            threadID: request.threadID
         )
     }
 
@@ -429,13 +434,6 @@ private struct WorkspaceFileDownloadScreen: View {
     let fileName: String
     let onDismiss: () -> Void
     var downloadReason: String? = nil
-
-    @Environment(CodexService.self) private var codex
-    @State private var downloadID: UUID?
-    @State private var downloadedFile: WorkspaceFileDownload?
-    @State private var isChoosingDestination = false
-    @State private var progress = 0.0
-    @State private var message: String?
 
     var body: some View {
         NavigationStack {
@@ -453,24 +451,8 @@ private struct WorkspaceFileDownloadScreen: View {
                         .multilineTextAlignment(.center)
                 }
 
-                if downloadID != nil {
-                    ProgressView("Downloading file…", value: progress)
-                } else {
-                    Button {
-                        downloadID = UUID()
-                    } label: {
-                        Label("Download to Files", systemImage: "arrow.down")
-                    }
+                WorkspaceFileDownloadButton(request: request)
                     .buttonStyle(.borderedProminent)
-                    .disabled(isChoosingDestination)
-                }
-
-                if let message {
-                    Text(message)
-                        .font(AppFont.caption())
-                        .foregroundStyle(.secondary)
-                        .multilineTextAlignment(.center)
-                }
             }
             .padding(28)
             .frame(maxWidth: 420)
@@ -478,9 +460,49 @@ private struct WorkspaceFileDownloadScreen: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("Done") {
-                        discardDownloadedFile()
-                        onDismiss()
+                    Button("Done") { onDismiss() }
+                }
+            }
+        }
+    }
+}
+
+// Shares the original-file download and Files picker between file and text previews.
+private struct WorkspaceFileDownloadButton: View {
+    let request: WorkspaceFilePreviewRequest
+    var isCompact = false
+
+    @Environment(CodexService.self) private var codex
+    @State private var downloadID: UUID?
+    @State private var downloadedFile: WorkspaceFileDownload?
+    @State private var isChoosingDestination = false
+    @State private var progress = 0.0
+    @State private var message: String?
+    @State private var isShowingError = false
+
+    var body: some View {
+        VStack(spacing: 0) {
+            if isCompact {
+                if downloadID != nil {
+                    ProgressView()
+                        .accessibilityLabel("Downloading file…")
+                        .accessibilityValue(Text(progress, format: .percent.precision(.fractionLength(0))))
+                } else {
+                    downloadButton
+                        .labelStyle(.iconOnly)
+                }
+            } else {
+                VStack(spacing: 16) {
+                    if downloadID != nil {
+                        ProgressView("Downloading file…", value: progress)
+                    } else {
+                        downloadButton
+                    }
+                    if let message {
+                        Text(message)
+                            .font(AppFont.caption())
+                            .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.center)
                     }
                 }
             }
@@ -494,11 +516,30 @@ private struct WorkspaceFileDownloadScreen: View {
                 message = String(localized: "Saved to Files.")
             case .failure(let error):
                 message = error.localizedDescription
+                isShowingError = isCompact
             }
             discardDownloadedFile()
         } onCancellation: {
             discardDownloadedFile()
         }
+        .alert("File", isPresented: $isShowingError) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(message ?? "")
+        }
+        .onDisappear {
+            // The Files picker may cover the preview while it still needs the source file.
+            if !isChoosingDestination { discardDownloadedFile() }
+        }
+    }
+
+    private var downloadButton: some View {
+        Button {
+            downloadID = UUID()
+        } label: {
+            Label("Download to Files", systemImage: "arrow.down")
+        }
+        .disabled(isChoosingDestination)
     }
 
     private func download() async {
@@ -506,7 +547,9 @@ private struct WorkspaceFileDownloadScreen: View {
         message = nil
         defer { downloadID = nil }
         do {
-            let file = try await codex.downloadWorkspaceFile(path: request.path, cwd: request.currentWorkingDirectory) {
+            let file = try await codex.downloadWorkspaceFile(
+                path: request.path, cwd: request.currentWorkingDirectory, threadID: request.threadID
+            ) {
                 progress = $0
             }
             guard !Task.isCancelled else {
@@ -516,7 +559,10 @@ private struct WorkspaceFileDownloadScreen: View {
             downloadedFile = file
             isChoosingDestination = true
         } catch {
-            if !Task.isCancelled { message = error.localizedDescription }
+            if !Task.isCancelled {
+                message = error.localizedDescription
+                isShowingError = isCompact
+            }
         }
     }
 
@@ -528,6 +574,7 @@ private struct WorkspaceFileDownloadScreen: View {
 
 private struct WorkspaceTextFileViewerScreen: View {
     let file: WorkspaceTextFileReadResult
+    let request: WorkspaceFilePreviewRequest
     let onDismiss: () -> Void
     let onReload: () -> Void
 
@@ -570,6 +617,8 @@ private struct WorkspaceTextFileViewerScreen: View {
                     WorkspaceTextFilePreviewToolbarTitle(file: file)
                 }
                 ToolbarItemGroup(placement: .confirmationAction) {
+                    WorkspaceFileDownloadButton(request: request, isCompact: true)
+
                     Button {
                         onReload()
                     } label: {
@@ -1205,6 +1254,7 @@ private final class WorkspaceRunestoneTheme: Runestone.Theme {
 struct AssistantWorkspaceImagePreviewScreen: View {
     let reference: AssistantMarkdownImageReference
     let currentWorkingDirectory: String?
+    let prefersOriginal: Bool
     let onDismiss: () -> Void
 
     @Environment(CodexService.self) private var codex
@@ -1216,10 +1266,12 @@ struct AssistantWorkspaceImagePreviewScreen: View {
         reference: AssistantMarkdownImageReference,
         currentWorkingDirectory: String?,
         initialPayload: PreviewImagePayload? = nil,
+        prefersOriginal: Bool = false,
         onDismiss: @escaping () -> Void
     ) {
         self.reference = reference
         self.currentWorkingDirectory = currentWorkingDirectory
+        self.prefersOriginal = prefersOriginal
         self.onDismiss = onDismiss
         _payload = State(initialValue: initialPayload)
     }
@@ -1327,7 +1379,8 @@ struct AssistantWorkspaceImagePreviewScreen: View {
                 reference: reference,
                 currentWorkingDirectory: currentWorkingDirectory,
                 codex: codex,
-                force: force
+                force: force,
+                prefersOriginal: prefersOriginal
             )
         } catch CodexServiceError.rpcError(let failure) {
             errorMessage = WorkspaceFileError.displayMessage(for: failure)
@@ -1343,13 +1396,25 @@ enum AssistantWorkspaceImagePreviewLoader {
         reference: AssistantMarkdownImageReference,
         currentWorkingDirectory: String?,
         codex: CodexService,
-        force: Bool = false
+        force: Bool = false,
+        prefersOriginal: Bool = false,
+        chatFileLink: Bool = false
     ) async throws -> PreviewImagePayload {
-        let cachedPreview = await WorkspaceImagePreviewCache.shared.cachedPreview(forPath: reference.path)
+        let isContentAddressed = CodexImageAttachment.isHistoryImageReference(reference.path)
+        let usesScopedFile = reference.historyThreadId != nil && !isContentAddressed
+        let cachedPreview = prefersOriginal || usesScopedFile ? nil
+            : await WorkspaceImagePreviewCache.shared.cachedPreview(forPath: reference.path)
+        if !force, isContentAddressed, let cachedPreview {
+            return PreviewImagePayload(image: cachedPreview.payload.image, title: cachedPreview.metadata.fileName)
+        }
         let result = try await codex.readWorkspaceImage(
             path: reference.path,
             cwd: currentWorkingDirectory,
-            cachedMetadata: force ? nil : cachedPreview?.metadata
+            cachedMetadata: force ? nil : cachedPreview?.metadata,
+            historyThreadId: reference.historyThreadId,
+            historyItemId: reference.historyItemId,
+            prefersOriginal: prefersOriginal,
+            chatFileLink: chatFileLink
         )
         if result.isNotModified, let cachedPreview {
             return PreviewImagePayload(
@@ -1358,7 +1423,12 @@ enum AssistantWorkspaceImagePreviewLoader {
             )
         }
 
-        let decodedImage = try await WorkspaceImagePreviewCache.shared.preview(for: result)
+        let decodedImage: CommandImagePreviewPayload
+        if (prefersOriginal || usesScopedFile), let data = result.data {
+            decodedImage = try await CommandImagePreviewDecoder.decode(data, maxPixelDimension: prefersOriginal ? 4_096 : 1_600)
+        } else {
+            decodedImage = try await WorkspaceImagePreviewCache.shared.preview(for: result)
+        }
         return PreviewImagePayload(
             image: decodedImage.image,
             title: result.fileName.isEmpty ? reference.fileName : result.fileName
@@ -1453,10 +1523,8 @@ actor WorkspaceImagePreviewCache {
 }
 
 nonisolated private enum CommandImagePreviewDecoder {
-    private static let maxPreviewPixelDimension = 2_400
-
     // Downsamples and prepares the preview off the main actor before presenting it.
-    static func decode(_ data: Data) async throws -> CommandImagePreviewPayload {
+    static func decode(_ data: Data, maxPixelDimension: Int = 2_400) async throws -> CommandImagePreviewPayload {
         try await Task.detached(priority: .userInitiated) {
             let sourceOptions = [kCGImageSourceShouldCache: false] as CFDictionary
             guard let source = CGImageSourceCreateWithData(data as CFData, sourceOptions) else {
@@ -1467,7 +1535,7 @@ nonisolated private enum CommandImagePreviewDecoder {
                 kCGImageSourceCreateThumbnailFromImageAlways: true,
                 kCGImageSourceCreateThumbnailWithTransform: true,
                 kCGImageSourceShouldCacheImmediately: true,
-                kCGImageSourceThumbnailMaxPixelSize: maxPreviewPixelDimension,
+                kCGImageSourceThumbnailMaxPixelSize: maxPixelDimension,
             ] as CFDictionary
 
             if let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbnailOptions) {

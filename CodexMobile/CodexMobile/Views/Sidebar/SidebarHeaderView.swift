@@ -102,7 +102,7 @@ struct SidebarHeaderView: View {
     private var hamburgerButton: some View {
         SidebarToolbarIconButton(
             icon: .custom { TwoLineHamburgerIcon() },
-            accessibilityLabel: "Close menu",
+            accessibilityLabel: String(localized: "Close menu"),
             action: onClose
         )
     }
@@ -112,7 +112,7 @@ struct SidebarHeaderView: View {
     private var settingsButton: some View {
         SidebarToolbarIconButton(
             icon: .systemImage("gearshape"),
-            accessibilityLabel: "Settings",
+            accessibilityLabel: String(localized: "Settings"),
             action: overflowActions.onOpenSettings
         )
     }
@@ -127,7 +127,7 @@ struct SidebarHeaderView: View {
                 // matches the surrounding header glyphs exactly.
                 SidebarToolbarIconButton(
                     icon: .systemImage("ellipsis"),
-                    accessibilityLabel: "More actions",
+                    accessibilityLabel: String(localized: "More actions"),
                     action: {}
                 )
                 .allowsHitTesting(false)
@@ -140,7 +140,7 @@ struct SidebarHeaderView: View {
     private func buildOverflowMenu() -> UIMenu {
         var sections: [UIMenuElement] = [
             UIMenu(
-                title: "View",
+                title: String(localized: "View"),
                 options: [.displayInline, .singleSelection],
                 children: SidebarTaskViewMode.allCases.map { mode in
                     UIAction(
@@ -158,21 +158,21 @@ struct SidebarHeaderView: View {
                 options: [.displayInline],
                 children: [
                     overflowAction(
-                        title: "New Chat",
+                        title: String(localized: "New Chat"),
                         systemName: "square.and.pencil",
                         isEnabled: overflowActions.isEnabled
                     ) {
                         overflowActions.onNewChat()
                     },
                     overflowAction(
-                        title: "Quick Chat",
+                        title: String(localized: "Quick Chat"),
                         systemName: "message",
                         isEnabled: overflowActions.isEnabled
                     ) {
                         overflowActions.onQuickChat()
                     },
                     overflowAction(
-                        title: "New Project",
+                        title: String(localized: "New Project"),
                         systemName: "folder.badge.plus",
                         isEnabled: overflowActions.isEnabled
                     ) {
@@ -184,7 +184,7 @@ struct SidebarHeaderView: View {
                 title: "",
                 options: [.displayInline],
                 children: [
-                    overflowAction(title: "Connections", systemName: "globe") {
+                    overflowAction(title: String(localized: "Connections"), systemName: "globe") {
                         overflowActions.onOpenConnections()
                     },
                 ]
@@ -199,7 +199,7 @@ struct SidebarHeaderView: View {
                     title: "",
                     options: [.displayInline],
                     children: [
-                        overflowAction(title: "Settings", systemName: "gearshape") {
+                        overflowAction(title: String(localized: "Settings"), systemName: "gearshape") {
                             overflowActions.onOpenSettings()
                         },
                     ]

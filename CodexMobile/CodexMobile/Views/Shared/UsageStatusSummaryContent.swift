@@ -23,6 +23,7 @@ struct UsageStatusSummaryContent: View {
     let rateLimitBuckets: [CodexRateLimitBucket]
     let isLoadingRateLimits: Bool
     let rateLimitsErrorMessage: String?
+    let creditBalance: String?
     let contextPlacement: ContextPlacement
     let showsRateLimitHeader: Bool
     let refreshControl: UsageStatusRefreshControl?
@@ -33,6 +34,7 @@ struct UsageStatusSummaryContent: View {
         rateLimitBuckets: [CodexRateLimitBucket],
         isLoadingRateLimits: Bool,
         rateLimitsErrorMessage: String?,
+        creditBalance: String? = nil,
         contextPlacement: ContextPlacement = .top,
         showsRateLimitHeader: Bool = true,
         refreshControl: UsageStatusRefreshControl? = nil
@@ -42,6 +44,7 @@ struct UsageStatusSummaryContent: View {
         self.rateLimitBuckets = rateLimitBuckets
         self.isLoadingRateLimits = isLoadingRateLimits
         self.rateLimitsErrorMessage = rateLimitsErrorMessage
+        self.creditBalance = creditBalance
         self.contextPlacement = contextPlacement
         self.showsRateLimitHeader = showsRateLimitHeader
         self.refreshControl = refreshControl
@@ -58,6 +61,13 @@ struct UsageStatusSummaryContent: View {
             }
 
             rateLimitsSection
+
+            if let creditBalance {
+                LabeledContent("Credit balance") {
+                    Text(verbatim: creditBalance).monospacedDigit()
+                }
+                .font(AppFont.callout())
+            }
 
             if showsContextWindowSection && contextPlacement == .bottom {
                 Divider()
@@ -122,14 +132,40 @@ struct UsageStatusSummaryContent: View {
             Text("Context window")
                 .font(AppFont.subheadline(weight: .semibold))
 
-            metricRow(
-                label: "Context",
-                value: contextValue(for: displayUsage),
-                detail: contextDetail(for: displayUsage),
-                monospace: true
-            )
+            contextMetrics(displayUsage)
 
             progressBar(progress: displayUsage.fractionUsed)
+        }
+    }
+
+    @ViewBuilder
+    private func contextMetrics(_ usage: ContextWindowUsage) -> some View {
+        if usage.tokenLimit > 0 {
+            let remaining = Text("\(usage.percentRemaining)% left")
+                .font(AppFont.mono(.callout))
+            let used = compactTokenCount(usage.tokensUsed)
+            let limit = compactTokenCount(usage.tokenLimit)
+            let counts = Text("Used \(used) / \(limit) tokens")
+                .font(AppFont.mono(.caption))
+                .foregroundStyle(.secondary)
+
+            ViewThatFits(in: .horizontal) {
+                HStack(alignment: .firstTextBaseline, spacing: 12) {
+                    remaining
+                    counts
+                }
+                .fixedSize(horizontal: true, vertical: false)
+
+                VStack(alignment: .leading, spacing: 4) {
+                    remaining
+                    counts
+                }
+                .fixedSize(horizontal: false, vertical: true)
+            }
+            .accessibilityElement(children: .combine)
+        } else {
+            Text("0 used")
+                .font(AppFont.mono(.callout))
         }
     }
 
@@ -183,33 +219,6 @@ struct UsageStatusSummaryContent: View {
         }
     }
 
-    private func metricRow(
-        label: String,
-        value: String,
-        detail: String? = nil,
-        monospace: Bool = false
-    ) -> some View {
-        HStack(alignment: .firstTextBaseline, spacing: 10) {
-            Text("\(label):")
-                .font(AppFont.mono(.callout))
-                .foregroundStyle(.secondary)
-
-            Spacer(minLength: 12)
-
-            Text(value)
-                .font(monospace ? AppFont.mono(.callout) : AppFont.headline(weight: .semibold))
-                .foregroundStyle(.primary)
-
-            if let detail {
-                Text(detail)
-                    .font(AppFont.mono(.caption))
-                    .foregroundStyle(.secondary)
-            }
-
-            Spacer(minLength: 0)
-        }
-    }
-
     private func progressBar(progress: Double) -> some View {
         let clampedProgress = min(max(progress, 0), 1)
 
@@ -245,15 +254,6 @@ struct UsageStatusSummaryContent: View {
         default:
             return groupedTokenCount(count)
         }
-    }
-
-    private func contextValue(for usage: ContextWindowUsage) -> String {
-        usage.tokenLimit > 0 ? "\(usage.percentRemaining)% left" : "0 used"
-    }
-
-    private func contextDetail(for usage: ContextWindowUsage) -> String? {
-        guard usage.tokenLimit > 0 else { return nil }
-        return "(\(compactTokenCount(usage.tokensUsed)) used / \(compactTokenCount(usage.tokenLimit)))"
     }
 
     private func groupedTokenCount(_ count: Int) -> String {

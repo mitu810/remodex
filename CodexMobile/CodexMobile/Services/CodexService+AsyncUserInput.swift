@@ -71,13 +71,13 @@ extension CodexService {
     private func deliverAsyncUserInput(threadId: String, messageID: String) async {
         guard let index = messagesByThread[threadId]?.firstIndex(where: { $0.id == messageID }),
               let input = messagesByThread[threadId]?[index].asyncUserInput,
-              let responseText = input.responseText,
               let responseMessageID = input.responseMessageID,
               input.status == .submitting || input.status == .queued else { return }
 
         var deliveryMayHaveStarted = false
         do {
             guard isConnected, isInitialized else { throw CodexServiceError.disconnected }
+            let responseText = try input.wireReply(itemID: messagesByThread[threadId]?[index].itemId)
             if threadHasActiveOrRunningTurn(threadId) {
                 let turnID = try await resolveInFlightTurnID(threadId: threadId)
                 guard let turnID, !Self.isSyntheticPlaceholderTurnID(turnID) else {

@@ -101,18 +101,15 @@ struct SystemMessageContentView: View {
         let actionEntries = renderState.actionEntries
         let hasActionRows = !actionEntries.isEmpty
         let allEntries = hasActionRows ? actionEntries : (renderState.summary?.entries ?? [])
-        let fallbackText = renderState.bodyText.trimmingCharacters(in: .whitespacesAndNewlines)
-
         if message.isStreaming {
             fileChangeStreamingSystemView(
-                entries: allEntries,
-                fallbackText: fallbackText
+                entries: allEntries
             )
         } else {
             VStack(alignment: .leading, spacing: 8) {
                 FileChangeSummaryBox(
                     entries: allEntries,
-                    fallbackText: fallbackText,
+                    fallbackText: "",
                     detailBodyText: renderState.detailBodyText,
                     messageID: message.id
                 )
@@ -130,12 +127,11 @@ struct SystemMessageContentView: View {
     private static let maxVisibleStreamingFileChangeEntries = 4
 
     private func fileChangeStreamingSystemView(
-        entries: [TurnFileChangeSummaryEntry],
-        fallbackText: String
+        entries: [TurnFileChangeSummaryEntry]
     ) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             if entries.isEmpty {
-                Text(fallbackText.isEmpty ? text : fallbackText)
+                Text("File changes")
                     .font(AppFont.footnote())
                     .foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, alignment: .leading)

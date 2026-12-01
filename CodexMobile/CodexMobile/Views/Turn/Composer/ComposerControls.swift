@@ -22,6 +22,7 @@ struct ComposerAttachmentMenu: View {
     let remainingAttachmentSlots: Int
     let isInteractionLocked: Bool
     let onSetPlanModeArmed: (Bool) -> Void
+    var onTapAddFile: (() -> Void)? = nil
     let onTapAddImage: () -> Void
     let onTapTakePhoto: () -> Void
     var iconSide: CGFloat = 24
@@ -32,7 +33,7 @@ struct ComposerAttachmentMenu: View {
     private let metaLabelColor = Color(.secondaryLabel)
 
     var body: some View {
-        UIKitMenuButton {
+        UIKitMenuButton(elementOrder: .fixed) {
             RemodexIcon.image(systemName: "plus")
                 .font(AppFont.title3(weight: .regular))
                 .foregroundStyle(Color.primary)
@@ -72,15 +73,7 @@ struct ComposerAttachmentMenu: View {
             )
         }
 
-        let attachmentActions: [UIMenuElement] = [
-            UIAction(
-                title: String(localized: "Photo library"),
-                image: RemodexIcon.menuUIImage(systemName: "photo"),
-                attributes: remainingAttachmentSlots == 0 ? .disabled : []
-            ) { _ in
-                HapticFeedback.shared.triggerImpactFeedback()
-                onTapAddImage()
-            },
+        var attachmentActions: [UIMenuElement] = [
             UIAction(
                 title: String(localized: "Take a photo"),
                 image: RemodexIcon.menuUIImage(systemName: "camera.fill"),
@@ -89,13 +82,26 @@ struct ComposerAttachmentMenu: View {
                 HapticFeedback.shared.triggerImpactFeedback()
                 onTapTakePhoto()
             },
+            UIAction(
+                title: String(localized: "Photo library"),
+                image: RemodexIcon.menuUIImage(systemName: "photo"),
+                attributes: remainingAttachmentSlots == 0 ? .disabled : []
+            ) { _ in
+                HapticFeedback.shared.triggerImpactFeedback()
+                onTapAddImage()
+            },
         ]
-
-        var sections: [UIMenuElement] = []
+        if let onTapAddFile {
+            attachmentActions.append(UIAction(title: String(localized: "Upload files"), image: UIImage(systemName: "doc")) { _ in
+                onTapAddFile()
+            })
+        }
+        var sections: [UIMenuElement] = [
+            UIMenu(options: [.displayInline], children: attachmentActions),
+        ]
         if !modeActions.isEmpty {
             sections.append(UIMenu(options: [.displayInline], children: modeActions))
         }
-        sections.append(UIMenu(options: [.displayInline], children: attachmentActions))
         return UIMenu(children: sections)
     }
 

@@ -19,24 +19,28 @@ enum TurnComposerImageAttachmentState: Codable, Equatable, Sendable {
 }
 
 enum TurnAttachmentPipeline {
-    private static let maxPayloadDimension: CGFloat = 1600
+    // Four attachments plus JSON and secure transport base64 fit a 16 MiB frame.
+    private static let maxPayloadBytes = 1_750_000
     private static let thumbnailSide = TurnAttachmentThumbnailMetrics.side
-    private static let payloadCompressionQuality: CGFloat = 0.6
     private static let thumbnailCompressionQuality: CGFloat = 0.6
     private static let thumbnailCache = NSCache<NSString, UIImage>()
 
     // Builds both payload and preview formats from raw picker data.
     nonisolated static func makeAttachment(from sourceData: Data) -> CodexImageAttachment? {
-        guard let normalizedJPEGData = normalizePayloadJPEG(from: sourceData),
-              let thumbnailBase64 = makeThumbnailBase64JPEG(from: normalizedJPEGData) else {
+        guard let image = UIImage(data: sourceData),
+              let payload = attachmentPayload(from: sourceData, image: image),
+              let thumbnailBase64 = makeThumbnailBase64JPEG(from: payload.data) else {
             return nil
         }
 
-        let payloadDataURL = "data:image/jpeg;base64,\(normalizedJPEGData.base64EncodedString())"
+        let payloadDataURL = "data:\(payload.mimeType);base64,\(payload.data.base64EncodedString())"
+        let reference = CodexImageAttachment.historyImageReference(
+            mimeType: payload.mimeType, data: payload.data, fileName: payload.mimeType == "image/png" ? "Image.png" : "Image.jpg"
+        )
         return CodexImageAttachment(
             thumbnailBase64JPEG: thumbnailBase64,
             payloadDataURL: payloadDataURL,
-            sourceURL: nil
+            sourceURL: reference
         )
     }
 
@@ -60,29 +64,42 @@ enum TurnAttachmentPipeline {
         return image
     }
 
-    // Converts any image source into a normalized JPEG payload to keep network and memory predictable.
-    private nonisolated static func normalizePayloadJPEG(from sourceData: Data) -> Data? {
-        guard let image = UIImage(data: sourceData) else {
-            return nil
+    private nonisolated static func attachmentPayload(from data: Data, image: UIImage) -> (data: Data, mimeType: String)? {
+        // Rendering preserves screenshot pixels without forwarding photo metadata.
+        if data.count <= maxPayloadBytes,
+           max(image.size.width, image.size.height) * image.scale <= 4_096,
+           data.starts(with: [137, 80, 78, 71, 13, 10, 26, 10]),
+           let png = renderPayloadImage(from: image, maxDimension: 4_096)?.pngData(),
+           png.count <= maxPayloadBytes {
+            return (png, "image/png")
         }
 
+        let encodings: [(CGFloat, CGFloat)] = [(2_800, 0.9), (2_048, 0.84), (1_600, 0.72)]
+        for (dimension, quality) in encodings {
+            if let jpeg = renderPayloadImage(from: image, maxDimension: dimension)?.jpegData(compressionQuality: quality),
+               jpeg.count <= maxPayloadBytes {
+                return (jpeg, "image/jpeg")
+            }
+        }
+        return nil
+    }
+
+    private nonisolated static func renderPayloadImage(from image: UIImage, maxDimension: CGFloat) -> UIImage? {
         let sourceSize = image.size
         guard sourceSize.width > 0, sourceSize.height > 0 else {
             return nil
         }
 
         let longestSide = max(sourceSize.width, sourceSize.height)
-        let scale = min(1, maxPayloadDimension / longestSide)
-        let targetSize = CGSize(width: floor(sourceSize.width * scale), height: floor(sourceSize.height * scale))
+        let scale = min(image.scale, maxDimension / longestSide)
+        let targetSize = CGSize(width: max(1, floor(sourceSize.width * scale)), height: max(1, floor(sourceSize.height * scale)))
         let format = UIGraphicsImageRendererFormat.default()
         format.scale = 1
         let renderer = UIGraphicsImageRenderer(size: targetSize, format: format)
 
-        let rendered = renderer.image { _ in
+        return renderer.image { _ in
             image.draw(in: CGRect(origin: .zero, size: targetSize))
         }
-
-        return rendered.jpegData(compressionQuality: payloadCompressionQuality)
     }
 
     // Produces the exact square cover thumbnail shown in composer and user bubble.

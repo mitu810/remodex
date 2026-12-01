@@ -65,6 +65,8 @@ For background operation, keep the relay running separately, set `REMODEX_RELAY`
 2. Create or continue a thread, then send a message.
 3. Reopen the phone app and let saved trust reconnect before scanning again.
 
+Use **Settings → Devices & Bridge** to check the current device, and the connection controls to retry with its saved pairing. A network change can make the saved relay unreachable temporarily. Check the same relay's `/health` endpoint from the phone before refreshing the QR.
+
 The phone cannot use `localhost` to reach another computer. Keep the relay running as well as the bridge. Remodex manages the bridge service lifecycle, and the relay has its own process.
 
 Pairing preserves legacy protocol field names so existing Mac records continue to work. Windows paths keep their drive/UNC spelling; Linux paths remain POSIX paths. Paths are interpreted on the host, not as iPhone filesystem paths.
@@ -98,12 +100,16 @@ Use `node ./phodex-bridge/bin/remodex.js <command>` from the source checkout, or
 
 Run `restart` after updating a global package so its saved launch paths are refreshed. Keep your source checkout in place while a service points at it.
 
+For an installed server kit, use [the bridge-only update instructions](server-install.zh-CN.md#仅更新-bridge). They cover the iPhone update control and the local ZIP updater for all three platforms.
+
 Configuration, service environment, logs and identity normally live under `~/.remodex` (`%USERPROFILE%\.remodex` on Windows). Windows uses current-user ACLs for private state; POSIX files are owner-only. API keys from the invoking terminal are not copied into service manifests. Authenticate Codex directly instead.
 
 ## Troubleshooting and scope
 
 - **QR does not appear:** check `status` and the reported log paths. Verify native `codex login status`, Codex executable selection and the relay address.
 - **Phone cannot connect:** verify reachability and local firewall rules. A successful health check on the computer does not prove the phone can reach the same address.
+- **Local health check returns a proxy error:** bypass the shell proxy with `curl --noproxy '*' -fsS http://127.0.0.1:9000/health`. Replace the port if the relay uses a different one.
+- **Desktop chat image cannot open:** use bridge 4.0.6 and an app build that supports chat-scoped image reads. User image attachments can open outside the repository when the local chat record identifies the attachment. From Bridge 4.0.7, ordinary downloads can also read an exact file path referenced by the current chat outside its workspace.
 - **Linux service unavailable:** use foreground `run`; do not use sudo to start a different user’s Codex.
 - **Another bridge is running:** stop it before starting another instance with the same state directory. Native instances use an OS-owned lock that releases when the process exits.
 - **Windows SSH terminal:** SSH is a separate connection. Its shell may be PowerShell or cmd.exe, so enter `cd` manually; the app does not send a POSIX auto-cd command for Windows directories.

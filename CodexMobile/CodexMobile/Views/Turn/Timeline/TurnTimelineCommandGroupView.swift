@@ -8,7 +8,7 @@ import SwiftUI
 
 struct TurnTimelineCommandGroupView: View {
     let group: TurnTimelineCommandGroup
-    let isRetryAvailable: Bool
+    let canEditUserMessage: Bool
     let cachedBlockInfoByMessageID: [String: AssistantBlockAccessoryState]
     let planSessionSource: CodexPlanSessionSource?
     let allowsAssistantPlanFallbackRecovery: Bool
@@ -19,7 +19,7 @@ struct TurnTimelineCommandGroupView: View {
     let newestStreamingMessageID: String?
     let autoScrollMode: TurnScrollOwnership
     let showsGlobalRunningIndicator: Bool
-    let onRetryUserMessage: (String) -> Void
+    let onSendEditedMessage: (CodexMessage, String) async throws -> Void
     let onTapAssistantRevert: (CodexMessage) -> Void
     let onTapSubagent: (CodexSubagentThreadPresentation) -> Void
 
@@ -91,7 +91,7 @@ struct TurnTimelineCommandGroupView: View {
     private func groupedMessageRow(_ message: CodexMessage) -> some View {
         TurnTimelineMessageRow(
             message: message,
-            isRetryAvailable: isRetryAvailable,
+            canEditUserMessage: canEditUserMessage,
             cachedBlockInfoByMessageID: cachedBlockInfoByMessageID,
             planSessionSource: planSessionSource,
             allowsAssistantPlanFallbackRecovery: allowsAssistantPlanFallbackRecovery,
@@ -103,7 +103,7 @@ struct TurnTimelineCommandGroupView: View {
             autoScrollMode: autoScrollMode,
             showsGlobalRunningIndicator: showsGlobalRunningIndicator,
             movesCopyAndRunningToGroupFooter: message.id == group.accessoryHostMessage?.id,
-            onRetryUserMessage: onRetryUserMessage,
+            onSendEditedMessage: onSendEditedMessage,
             onTapAssistantRevert: onTapAssistantRevert,
             onTapSubagent: onTapSubagent
         )

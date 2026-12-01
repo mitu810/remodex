@@ -96,7 +96,7 @@ enum SidebarThreadGrouping {
         runBadgeStateByThreadID: [String: CodexThreadRunBadgeState]
     ) -> [CodexThread] {
         sortThreadsByRecentActivity(
-            threads.filter { $0.syncState != .archivedLocal },
+            threads.filter { $0.syncState != .archivedLocal && !$0.isSubagent },
             runBadgeStateByThreadID: runBadgeStateByThreadID,
             viewMode: .activity
         )

@@ -45,7 +45,7 @@ struct TurnTimelineView<EmptyState: View, Composer: View>: View {
     let allowsAssistantPlanFallbackRecovery: Bool
     let threadMessagesForPlanMatching: [CodexMessage]
     let currentWorkingDirectory: String?
-    let isRetryAvailable: Bool
+    let canEditUserMessage: Bool
     let errorMessage: String?
     let hidesErrorMessage: Bool
     let onReportError: (String) -> Void
@@ -61,7 +61,7 @@ struct TurnTimelineView<EmptyState: View, Composer: View>: View {
     let isComposerFocused: Bool
     let isComposerAutocompletePresented: Bool
 
-    let onRetryUserMessage: (String) -> Void
+    let onSendEditedMessage: (CodexMessage, String) async throws -> Void
     let onTapAssistantRevert: (CodexMessage) -> Void
     let onTapSubagent: (CodexSubagentThreadPresentation) -> Void
     let onRevealEarlierMessages: (Int) -> Void
@@ -95,12 +95,7 @@ struct TurnTimelineView<EmptyState: View, Composer: View>: View {
     @State private var localEarlierRevealTask: Task<Void, Never>?
     @State private var scrollGeometryCoalescer = ScrollGeometryCoalescer()
     @State private var nativeScrollController = TurnTimelineNativeScrollController()
-    @State private var earlierHistoryAnchor: EarlierHistoryAnchor?
-
-    private struct EarlierHistoryAnchor {
-        let firstMessageID: String
-        let origin: TurnTimelineNativeScrollController.HistoryAnchorOrigin
-    }
+    @State private var historyStartBeforeLoad: String?
 
     /// The service supplies paginated render windows; legacy full-history threads still slice locally.
     private var visibleMessages: ArraySlice<CodexMessage> {
@@ -267,7 +262,9 @@ struct TurnTimelineView<EmptyState: View, Composer: View>: View {
     private var pendingStreamingAssistantPlaceholderID: String? {
         guard isRunStartingOrRunning else { return nil }
 
-        let renderedMessageIDs = Set(
+        // The active row usually has content already. Only index the rows
+        // when an empty streaming candidate actually needs an anchor lookup.
+        lazy var renderedMessageIDs = Set(
             renderCacheState.visibleRenderItems.compactMap { item -> String? in
                 guard case .message(let message) = item else { return nil }
                 return message.id
@@ -350,7 +347,7 @@ struct TurnTimelineView<EmptyState: View, Composer: View>: View {
                             earlierMessagesErrorMessage: olderHistoryLoadErrorMessage,
                             renderItems: visibleRenderItems,
                             showsGlobalRunningIndicator: shouldShowTimelineRunningIndicator,
-                            isRetryAvailable: isRetryAvailable,
+                            canEditUserMessage: canEditUserMessage,
                             cachedBlockInfoByMessageID: renderCacheState.blockInfoByMessageID,
                             planSessionSource: planSessionSource,
                             allowsAssistantPlanFallbackRecovery: allowsAssistantPlanFallbackRecovery,
@@ -360,9 +357,8 @@ struct TurnTimelineView<EmptyState: View, Composer: View>: View {
                             planMatchingFingerprint: planMatchingFingerprint,
                             newestStreamingMessageID: renderCacheState.newestStreamingMessageID,
                             autoScrollMode: autoScrollMode,
-                            historyAnchorItemID: earlierHistoryAnchor?.origin.itemID ?? historyAnchorCandidateID,
-                            onHistoryAnchorOriginChanged: handleHistoryAnchorOriginChanged,
-                            onRetryUserMessage: onRetryUserMessage,
+                            nativeScrollController: nativeScrollController,
+                            onSendEditedMessage: onSendEditedMessage,
                             onTapAssistantRevert: onTapAssistantRevert,
                             onTapSubagent: onTapSubagent,
                             onLoadEarlierMessages: handleLoadEarlierMessages,
@@ -381,6 +377,12 @@ struct TurnTimelineView<EmptyState: View, Composer: View>: View {
                         )
                         .padding(.top, 12)
                         .padding(.bottom, 12)
+
+                        SubagentThreadSummaryCard(parentThreadId: threadID, onOpenSubagent: onTapSubagent)
+                            .frame(width: contentWidth, alignment: .leading)
+                            .padding(.horizontal, timelineHorizontalPadding)
+                            .frame(width: viewport.size.width, alignment: .leading)
+                            .padding(.bottom, 12)
 
                         // Keep bottom anchor outside the message stack so it is always
                         // reachable by scrollTo regardless of VStack layout timing.
@@ -413,8 +415,8 @@ struct TurnTimelineView<EmptyState: View, Composer: View>: View {
                     .modifier(
                         TurnTimelineScrollObserverModifier(
                             onTapOutsideComposer: onTapOutsideComposer,
-                            onScrollPhaseChange: { oldPhase, newPhase in
-                                handleScrollPhaseChange(from: oldPhase, to: newPhase, using: proxy)
+                            onScrollPhaseChange: { oldPhase, newPhase, geometry in
+                                handleScrollPhaseChange(from: oldPhase, to: newPhase, geometry: geometry, using: proxy)
                             },
                             onScrollGeometryChange: { old, new in
                                 handleScrollGeometryChange(old: old, new: new, using: proxy)
@@ -425,6 +427,11 @@ struct TurnTimelineView<EmptyState: View, Composer: View>: View {
                     .modifier(timelineRenderChangeHandlers(using: proxy))
                     .onChange(of: visibleMessagesBoundarySignature) { _, _ in
                         handleVisibleMessagesChange(using: proxy)
+                    }
+                    .onChange(of: isEarlierHistoryInteractionActive) { _, isActive in
+                        if !isActive, historyStartBeforeLoad != nil {
+                            finishHistoryPositionRestore()
+                        }
                     }
                     .safeAreaInset(edge: .bottom, spacing: 0) {
                         footer(scrollToBottomAction: {
@@ -664,12 +671,7 @@ struct TurnTimelineView<EmptyState: View, Composer: View>: View {
         }
 
         // Loading older history is explicit user ownership of the viewport.
-        earlierHistoryAnchor = nil
-        if let firstMessageID = visibleMessages.first?.id,
-           let origin = nativeScrollController.historyAnchorOrigin,
-           origin.itemID == historyAnchorCandidateID {
-            earlierHistoryAnchor = EarlierHistoryAnchor(firstMessageID: firstMessageID, origin: origin)
-        }
+        historyStartBeforeLoad = nativeScrollController.captureHistoryPosition() ? visibleMessages.first?.id : nil
         isAwaitingAssistantResponse = false
         transitionScrollOwnership(.loadEarlier)
         progressiveTailRevealTask?.cancel()
@@ -712,24 +714,14 @@ struct TurnTimelineView<EmptyState: View, Composer: View>: View {
         }
     }
 
-    private var historyAnchorCandidateID: String? {
-        // Plain message identities remain stable when neighbouring tool rows are regrouped.
-        let items = visibleRenderItems
-        let firstMessage = items.first { item in
-            if case .message = item { return true }
-            return false
-        }
-        return firstMessage?.id ?? items.first?.id
+    private func finishHistoryPositionRestore() {
+        historyStartBeforeLoad = nil
+        nativeScrollController.restoreHistoryPositionAfterLayout()
     }
 
-    private func handleHistoryAnchorOriginChanged(_ origin: TurnTimelineNativeScrollController.HistoryAnchorOrigin) {
-        nativeScrollController.recordHistoryAnchorOrigin(origin)
-        guard let anchor = earlierHistoryAnchor,
-              origin.itemID == anchor.origin.itemID,
-              visibleMessages.first?.id != anchor.firstMessageID,
-              visibleMessages.contains(where: { $0.id == anchor.firstMessageID }) else { return }
-        earlierHistoryAnchor = nil
-        nativeScrollController.restoreAfterPrepending(from: anchor.origin, to: origin)
+    private func cancelHistoryPositionRestore() {
+        historyStartBeforeLoad = nil
+        nativeScrollController.cancelHistoryRestore()
     }
 
     // Debounces the top button so a single tap cannot consume many local pages before SwiftUI lays out.
@@ -747,7 +739,7 @@ struct TurnTimelineView<EmptyState: View, Composer: View>: View {
     }
 
     private func handleScrollToLatestButtonTap(using proxy: ScrollViewProxy) {
-        earlierHistoryAnchor = nil
+        cancelHistoryPositionRestore()
         HapticFeedback.shared.triggerImpactFeedback(style: .light)
         nativeScrollController.cancelUserMomentum()
         isAwaitingAssistantResponse = false
@@ -798,7 +790,7 @@ struct TurnTimelineView<EmptyState: View, Composer: View>: View {
 
     // Cancels any delayed scroll work so old thread sessions cannot move the new one.
     private func cancelScrollTasks() {
-        earlierHistoryAnchor = nil
+        cancelHistoryPositionRestore()
         scrollGeometryCoalescer.cancel()
         progressiveTailRevealTask?.cancel()
         progressiveTailRevealTask = nil
@@ -891,6 +883,9 @@ struct TurnTimelineView<EmptyState: View, Composer: View>: View {
             "visible messages changed token=\(timelineChangeToken) "
                 + "messageCount=\(messages.count) visibleTail=\(visibleTailCount)"
         )
+        if let historyStartBeforeLoad, historyStartBeforeLoad != visibleMessages.first?.id {
+            finishHistoryPositionRestore()
+        }
         recomputeRenderItemsAndBlockInfoIfNeeded()
         handleTimelineMutation(using: proxy)
     }
@@ -903,7 +898,7 @@ struct TurnTimelineView<EmptyState: View, Composer: View>: View {
 
     private func handleOlderHistoryErrorChange(_ newValue: String?) {
         if newValue != nil {
-            earlierHistoryAnchor = nil
+            cancelHistoryPositionRestore()
             pendingRemoteEarlierLoadMessageCount = nil
         }
     }
@@ -1141,15 +1136,11 @@ struct TurnTimelineView<EmptyState: View, Composer: View>: View {
 
     // Finalizes ownership only after deceleration reaches idle, so a flick that
     // naturally lands at the bottom can re-enable follow mode.
-    private func handleUserScrollInteractionEnded(using proxy: ScrollViewProxy) {
+    private func handleUserScrollInteractionEnded(isAtBottom: Bool, didScroll: Bool, using proxy: ScrollViewProxy) {
         isUserTouchingScroll = false
-        let effectiveBottom = TurnScrollStateTracker.effectiveBottomState(
-            committedIsAtBottom: isScrolledToBottom,
-            latestObservedIsAtBottom: scrollGeometryCoalescer.latestObservedIsAtBottom
-        )
-        isScrolledToBottom = effectiveBottom
-        if !didLoadEarlierDuringDrag {
-            transitionScrollOwnership(.userInteractionEnded(isAtBottom: effectiveBottom))
+        isScrolledToBottom = isAtBottom
+        if didScroll, !didLoadEarlierDuringDrag, !isEarlierHistoryInteractionActive {
+            transitionScrollOwnership(.userInteractionEnded(isAtBottom: isAtBottom))
         }
         didLoadEarlierDuringDrag = false
         handleTimelineMutation(using: proxy)
@@ -1159,12 +1150,15 @@ struct TurnTimelineView<EmptyState: View, Composer: View>: View {
     private func handleScrollPhaseChange(
         from oldPhase: ScrollPhase,
         to newPhase: ScrollPhase,
+        geometry: ScrollBottomState,
         using proxy: ScrollViewProxy
     ) {
+        scrollGeometryCoalescer.observe(geometry)
         updateStreamingInteractionMonitor(from: oldPhase, to: newPhase)
         isUserDraggingTimeline = newPhase == .interacting
         switch newPhase {
         case .tracking:
+            cancelHistoryPositionRestore()
             didLoadEarlierDuringDrag = false
             handleUserScrollTrackingBegan()
         case .interacting:
@@ -1178,7 +1172,11 @@ struct TurnTimelineView<EmptyState: View, Composer: View>: View {
             isUserTouchingScroll = false
         case .idle:
             if oldPhase == .tracking || oldPhase == .interacting || oldPhase == .decelerating {
-                handleUserScrollInteractionEnded(using: proxy)
+                handleUserScrollInteractionEnded(
+                    isAtBottom: geometry.isAtBottom,
+                    didScroll: oldPhase != .tracking,
+                    using: proxy
+                )
             }
         case .animating:
             return
@@ -1300,7 +1298,7 @@ struct TurnTimelineView<EmptyState: View, Composer: View>: View {
     // completion-held single-flight path above.
     private func scrollToBottom(using proxy: ScrollViewProxy) {
         guard !messages.isEmpty else { return }
-        earlierHistoryAnchor = nil
+        cancelHistoryPositionRestore()
         proxy.scrollTo(scrollBottomAnchorID, anchor: .bottom)
     }
 
@@ -1354,7 +1352,7 @@ private extension TurnTimelineView {
 // Keeps scroll-specific observers out of the main SwiftUI body so type-checking stays predictable.
 private struct TurnTimelineScrollObserverModifier: ViewModifier {
     let onTapOutsideComposer: () -> Void
-    let onScrollPhaseChange: (ScrollPhase, ScrollPhase) -> Void
+    let onScrollPhaseChange: (ScrollPhase, ScrollPhase, ScrollBottomState) -> Void
     let onScrollGeometryChange: (ScrollBottomState, ScrollBottomState) -> Void
 
     func body(content: Content) -> some View {
@@ -1366,8 +1364,8 @@ private struct TurnTimelineScrollObserverModifier: ViewModifier {
                 }
             )
             // Track real scroll phases instead of layering a competing drag gesture on top.
-            .onScrollPhaseChange { oldPhase, newPhase in
-                onScrollPhaseChange(oldPhase, newPhase)
+            .onScrollPhaseChange { oldPhase, newPhase, context in
+                onScrollPhaseChange(oldPhase, newPhase, ScrollBottomState.from(context.geometry))
             }
             .onScrollGeometryChange(for: ScrollBottomState.self) { geometry in
                 ScrollBottomState.from(geometry)

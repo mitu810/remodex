@@ -573,10 +573,19 @@ final class CodexServiceIncomingCommandExecutionTests: XCTestCase {
 
         XCTAssertEqual(history.count, 2)
         XCTAssertEqual(history.map(\.itemId), ["image-end", "image-view"])
-        XCTAssertEqual(history.map(\.text), [
-            "![Generated image](</Users/example/generated end.png>)",
-            "![Generated image](</Users/example/viewed image.png>)",
-        ])
+        XCTAssertEqual(history.map(\.role), [.assistant, .system])
+        XCTAssertEqual(history.first?.text, "![Generated image](</Users/example/generated end.png>)")
+        XCTAssertEqual(history.last?.attachments.first?.sourceURL, "/Users/example/viewed image.png")
+
+        let existing = CodexMessage(
+            threadId: threadID,
+            role: .assistant,
+            text: "![Generated image](</Users/example/viewed image.png>)",
+            turnId: turnID,
+            itemId: "image-view"
+        )
+        let merged = service.mergeHistoryMessages([existing], history)
+        XCTAssertEqual(merged.filter { $0.itemId == "image-view" }.map(\.role), [.system])
     }
 
     func testHistoryDecodesInputImageContentAsAttachment() {
@@ -3658,7 +3667,7 @@ final class CodexServiceIncomingCommandExecutionTests: XCTestCase {
         )
     }
 
-    func testCompletedImageViewItemAppendsGeneratedImagePreview() {
+    func testCompletedImageViewItemAppendsInspectionPreview() {
         let service = makeService()
         let threadID = "thread-\(UUID().uuidString)"
         let turnID = "turn-\(UUID().uuidString)"
@@ -3678,15 +3687,14 @@ final class CodexServiceIncomingCommandExecutionTests: XCTestCase {
             ])
         )
 
-        let imageRows = service.messages(for: threadID).filter {
-            $0.role == .assistant && $0.itemId == itemID
-        }
+        let imageRows = service.messages(for: threadID).filter { $0.itemId == itemID }
         XCTAssertEqual(imageRows.count, 1)
-        XCTAssertEqual(imageRows[0].turnId, turnID)
-        XCTAssertEqual(imageRows[0].text, "![Generated image](</Users/example/generated image.png>)")
+        XCTAssertEqual(imageRows.first?.role, .system)
+        XCTAssertEqual(imageRows.first?.turnId, turnID)
+        XCTAssertEqual(imageRows.first?.attachments.first?.sourceURL, imagePath)
     }
 
-    func testDirectCompletedImageViewItemAppendsGeneratedImagePreview() {
+    func testDirectCompletedImageViewItemAppendsInspectionPreview() {
         let service = makeService()
         let threadID = "thread-\(UUID().uuidString)"
         let turnID = "turn-\(UUID().uuidString)"
@@ -3704,12 +3712,11 @@ final class CodexServiceIncomingCommandExecutionTests: XCTestCase {
             ])
         )
 
-        let imageRows = service.messages(for: threadID).filter {
-            $0.role == .assistant && $0.itemId == itemID
-        }
+        let imageRows = service.messages(for: threadID).filter { $0.itemId == itemID }
         XCTAssertEqual(imageRows.count, 1)
-        XCTAssertEqual(imageRows[0].turnId, turnID)
-        XCTAssertEqual(imageRows[0].text, "![Generated image](</Users/example/generated image.png>)")
+        XCTAssertEqual(imageRows.first?.role, .system)
+        XCTAssertEqual(imageRows.first?.turnId, turnID)
+        XCTAssertEqual(imageRows.first?.attachments.first?.sourceURL, imagePath)
     }
 
     func testCompletedImageGenerationItemTypeAppendsGeneratedImagePreview() {

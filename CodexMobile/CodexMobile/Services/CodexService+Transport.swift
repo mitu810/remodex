@@ -135,11 +135,12 @@ private final class CodexConnectionReadyWaitState: @unchecked Sendable {
         return message
     }
 
-    func finish(_ result: Result<Void, Error>) {
+    @discardableResult
+    func finish(_ result: Result<Void, Error>) -> Bool {
         lock.lock()
         guard !didFinish else {
             lock.unlock()
-            return
+            return false
         }
 
         didFinish = true
@@ -148,9 +149,10 @@ private final class CodexConnectionReadyWaitState: @unchecked Sendable {
         lock.unlock()
 
         taskToCancel?.cancel()
+        // Release the opening handler before the caller installs its live socket handler.
+        connection.stateUpdateHandler = nil
         continuation.resume(with: result)
-        // Ignore future state transitions after first completion.
-        connection.stateUpdateHandler = { _ in }
+        return true
     }
 }
 
@@ -240,6 +242,7 @@ extension CodexService {
                             }
                         )
                     } catch {
+                        guard pendingRequests[requestKey] != nil else { return }
                         if shouldTreatSendFailureAsDisconnect(error) {
                             handleReceiveError(error)
                             return
@@ -416,6 +419,11 @@ extension CodexService {
                     return
                 }
 
+                if let deadline = self.bridgeUpdateRecoveryDeadline, .now < deadline {
+                    self.scheduleBridgeRecoveryProbe()
+                    continue
+                }
+
                 do {
                     try await self.sendWebSocketKeepAlivePing()
                 } catch {
@@ -426,6 +434,33 @@ extension CodexService {
                     return
                 }
             }
+        }
+    }
+
+    func beginBridgeUpdateRecovery(includesRelay: Bool) {
+        // Dependency staging can take up to three minutes for each selected component.
+        bridgeUpdateRecoveryDeadline = .now + .seconds(includesRelay ? 420 : 240)
+        scheduleBridgeRecoveryProbe(after: .seconds(4))
+    }
+
+    // A bridge can restart behind an open relay socket, which still answers WebSocket pings.
+    func scheduleBridgeRecoveryProbe(after delay: Duration = .zero) {
+        guard bridgeRecoveryProbeTask == nil, isConnected, isInitialized else { return }
+        let connection = webSocketConnection
+        let socket = webSocketTask
+        bridgeRecoveryProbeTask = Task { @MainActor [weak self] in
+            if delay > .zero {
+                try? await Task.sleep(for: delay)
+            }
+            guard let self else { return }
+            defer {
+                // Disconnect clears this slot; a cancelled task can finish after a new probe starts.
+                if !Task.isCancelled { self.bridgeRecoveryProbeTask = nil }
+            }
+            guard !Task.isCancelled, self.webSocketConnection === connection, self.webSocketTask === socket else {
+                return
+            }
+            await self.probeForegroundConnectionIfNeeded()
         }
     }
 
@@ -442,7 +477,7 @@ extension CodexService {
                 ?? CodexWebSocketKeepAlivePolicy.foregroundProbeTimeoutNanoseconds
         )
 
-        if case .failure(let error) = result,
+        if case .failure(let error) = result, !Task.isCancelled,
            isAppInForeground,
            webSocketConnection === probedConnection,
            webSocketTask === probedTask,
@@ -487,6 +522,16 @@ extension CodexService {
     // Only a served response proves the far side is alive, so the probe also asks for a
     // single thread row.
     private func performForegroundConnectionProbe() async throws {
+        if let deadline = bridgeUpdateRecoveryDeadline, .now < deadline,
+           let deviceID = secureSession?.macDeviceId {
+            // The bridge serves this locally, even while its Codex process is busy or restarting.
+            do {
+                _ = try await sendRequest(method: "desktop/preferences/read", params: nil, expectedSecureDeviceID: deviceID)
+            } catch CodexServiceError.rpcError {
+                // An authenticated RPC error also proves this bridge answered.
+            }
+            return
+        }
         try await sendWebSocketKeepAlivePing()
         _ = try await fetchCoalescedServerThreads(limit: 1)
     }
@@ -612,10 +657,12 @@ extension CodexService {
                                 return
                             }
                         } catch {
+                            guard self.webSocketConnection === connection else { return }
                             self.handleReceiveError(error)
                             return
                         }
                     }
+                    guard self.webSocketConnection === connection else { return }
                     self.receiveNextManualChunk(on: connection)
                 }
             }
@@ -687,7 +734,17 @@ extension CodexService {
         case .manualTCP:
             return try await establishManualTCPWebSocketConnection(url: url, token: token, role: role)
         case .networkWebSocket:
-            return try await establishNWWebSocketConnection(url: url, token: token, role: role)
+            do {
+                return try await establishNWWebSocketConnection(url: url, token: token, role: role)
+            } catch {
+                try Task.checkCancellation()
+                // A system HTTP proxy may serve /health but stall the WebSocket upgrade.
+                // Let Network.framework try the same endpoint directly before abandoning it.
+                guard canRetryDirectWebSocket(for: url), isRecoverableTransientConnectionError(error) else { throw error }
+                return try await establishNWWebSocketConnection(
+                    url: url, token: token, role: role, preferDirectRoute: true
+                )
+            }
         }
     }
 
@@ -704,6 +761,10 @@ extension CodexService {
             tcp: NWProtocolTCP.Options()
         )
         let connection = NWConnection(host: NWEndpoint.Host(endpoint.host), port: endpoint.port, using: parameters)
+        openingWebSocketConnection = connection
+        defer {
+            if openingWebSocketConnection === connection { openingWebSocketConnection = nil }
+        }
         let waitConfiguration = CodexConnectionReadyWaitConfiguration(
             logLabel: "manual TCP websocket",
             timeoutNanoseconds: 12_000_000_000,
@@ -711,9 +772,21 @@ extension CodexService {
         )
 
         codexLogPairingTransport("opening manual TCP websocket")
-        try await waitUntilManualConnectionReady(connection, configuration: waitConfiguration)
         do {
-            try await performManualWebSocketHandshake(on: connection, url: url, token: token, role: role)
+            try await withTaskCancellationHandler {
+                try Task.checkCancellation()
+                try await waitUntilConnectionReady(connection, configuration: waitConfiguration)
+                try Task.checkCancellation()
+                let upgradeTimeout = Task {
+                    try await Task.sleep(for: .seconds(12))
+                    connection.cancel()
+                }
+                defer { upgradeTimeout.cancel() }
+                try await performManualWebSocketHandshake(on: connection, url: url, token: token, role: role)
+                try Task.checkCancellation()
+            } onCancel: {
+                connection.cancel()
+            }
             codexLogPairingTransport("manual TCP websocket connected")
         } catch {
             connection.cancel()
@@ -746,7 +819,8 @@ extension CodexService {
     func establishNWWebSocketConnection(
         url: URL,
         token: String,
-        role: String? = nil
+        role: String? = nil,
+        preferDirectRoute: Bool = false
     ) async throws -> CodexWebSocketTransport {
         let scheme = (url.scheme ?? "ws").lowercased()
         let webSocketOptions = NWProtocolWebSocket.Options()
@@ -766,6 +840,7 @@ extension CodexService {
 
         let tlsOptions: NWProtocolTLS.Options? = (scheme == "wss") ? NWProtocolTLS.Options() : nil
         let parameters = NWParameters(tls: tlsOptions, tcp: NWProtocolTCP.Options())
+        parameters.preferNoProxies = preferDirectRoute
         parameters.defaultProtocolStack.applicationProtocols.insert(webSocketOptions, at: 0)
 
         codexLogPairingTransport("opening NWConnection websocket")
@@ -776,7 +851,17 @@ extension CodexService {
             timeoutMessage: "Connection timed out after 12s while opening the relay websocket."
         )
 
-        try await waitUntilConnectionReady(connection, configuration: waitConfiguration)
+        openingWebSocketConnection = connection
+        defer {
+            if openingWebSocketConnection === connection { openingWebSocketConnection = nil }
+        }
+        try await withTaskCancellationHandler {
+            try Task.checkCancellation()
+            try await waitUntilConnectionReady(connection, configuration: waitConfiguration)
+            try Task.checkCancellation()
+        } onCancel: {
+            connection.cancel()
+        }
 
         connection.stateUpdateHandler = { [weak self] state in
             Task { @MainActor [weak self] in
@@ -915,13 +1000,6 @@ extension CodexService {
     }
 
     // Waits for plain TCP readiness before sending the manual websocket upgrade request.
-    private func waitUntilManualConnectionReady(
-        _ connection: NWConnection,
-        configuration: CodexConnectionReadyWaitConfiguration
-    ) async throws {
-        try await waitUntilConnectionReady(connection, configuration: configuration)
-    }
-
     // Normalizes the one-shot NWConnection wait flow so timeout/cancel races surface a useful cause.
     private func waitUntilConnectionReady(
         _ connection: NWConnection,
@@ -959,11 +1037,11 @@ extension CodexService {
                 try? await Task.sleep(nanoseconds: configuration.timeoutNanoseconds)
                 guard !Task.isCancelled else { return }
                 let timeoutError = CodexServiceError.invalidInput(configuration.timeoutMessage)
+                guard waitState.finish(.failure(timeoutError)) else { return }
                 codexLogPairingTransport(
                     waitState.timeoutLogMessage(label: configuration.logLabel),
                     isFailure: true
                 )
-                waitState.finish(.failure(timeoutError))
                 connection?.cancel()
             }
             waitState.setTimeoutTask(timeoutTask)
@@ -1017,6 +1095,10 @@ extension CodexService {
         }
     }
 
+    func canRetryDirectWebSocket(for url: URL) -> Bool {
+        url.scheme?.lowercased() == "ws" && !prefersDirectRelayTransport(for: url)
+    }
+
     private func relayTransportPreference(for url: URL) -> CodexRelayTransportPreference {
         prefersDirectRelayTransport(for: url) ? .manualTCP : .networkWebSocket
     }
@@ -1055,8 +1137,17 @@ extension CodexService {
         }
 
         let lines = headerText.components(separatedBy: "\r\n")
-        guard let status = lines.first, status.contains(" 101 ") else {
-            throw CodexServiceError.invalidInput("Relay rejected websocket upgrade")
+        let status = lines.first?.split(separator: " ", maxSplits: 2)
+        guard let status, status.count >= 2, status[0].hasPrefix("HTTP/"),
+              let code = Int(status[1]) else {
+            throw CodexServiceError.invalidInput("Relay returned an invalid websocket upgrade status")
+        }
+        if [408, 502, 503, 504].contains(code) {
+            // A reverse proxy can stay online while the updated relay is restarting.
+            throw URLError(.resourceUnavailable)
+        }
+        guard code == 101 else {
+            throw CodexServiceError.invalidInput("Relay rejected websocket upgrade (HTTP \(code))")
         }
 
         var headers: [String: String] = [:]
@@ -1092,6 +1183,7 @@ extension CodexService {
                 return true
             case 0x9:
                 try await sendManualWebSocketFrame(opcode: 0xA, payload: frame.payload, on: connection)
+                guard webSocketConnection === connection else { return true }
             case 0xA:
                 break
             default:

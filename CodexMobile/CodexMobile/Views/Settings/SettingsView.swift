@@ -1,7 +1,7 @@
 // FILE: SettingsView.swift
-// Purpose: Settings for Local Mode (Codex runs on the paired computer, relay WebSocket).
+// Purpose: Settings category screens and their presentation state.
 // Layer: View
-// Exports: SettingsView
+// Exports: SettingsCategoryPage
 
 import SwiftUI
 import StoreKit
@@ -16,6 +16,7 @@ private struct SettingsComputerNamePresentation: Identifiable, Equatable {
 }
 
 private enum SettingsSheet: Identifiable, Equatable {
+    case connections
     case computerName(SettingsComputerNamePresentation)
     case commandReference
     case macLoginInfo
@@ -23,6 +24,8 @@ private enum SettingsSheet: Identifiable, Equatable {
 
     var id: String {
         switch self {
+        case .connections:
+            return "connections"
         case .computerName(let presentation):
             return "computerName-\(presentation.id)"
         case .commandReference:
@@ -43,60 +46,119 @@ private enum SettingsActivePresentation: Equatable {
     case offerCodeRedemption
 }
 
-struct SettingsView: View {
-    var connectCredentialDevice: ((String) async throws -> Void)? = nil
+struct SettingsCategoryPage: View {
+    let category: SettingsCategory
+    let focus: SettingsSearchAnchor?
+    let connectCredentialDevice: ((String) async throws -> Void)?
+    let deviceManagement: SettingsDeviceManagement?
+    @Binding var checkedLatestBridgeVersion: String?
     @Environment(CodexService.self) private var codex
     @Environment(SubscriptionService.self) private var subscriptions
     @AppStorage("codex.appFontStyle") private var appFontStyleRawValue = AppFont.defaultStoredStyleRawValue
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var followUpSettings = FollowUpBehaviorSettings()
+    private var followUpDeviceID: String? {
+        guard category == .conversation, scenePhase == .active, codex.isSessionReady else { return nil }
+        return codex.secureSession?.macDeviceId
+    }
     @State private var activePresentation: SettingsActivePresentation = .none
     @State private var isShowingAboutRemodex = false
+    @State private var pendingPairingAction: SettingsPairingAction?
 
     var body: some View {
-        List {
-            SettingsAppearanceCard(appFontStyle: appFontStyleBinding)
-            SettingsHistoryCard()
-            SettingsNotificationsCard()
-            SettingsRuntimeDefaultsCard()
-            SettingsBridgeVersionCard {
-                presentSettingsSheet(.commandReference)
+        ScrollViewReader { scroll in
+            List {
+                categoryContent
             }
-            if subscriptions.isBillingEnabled {
-                SettingsSubscriptionCard(
-                    onShowPaywall: {
-                        presentSettingsSheet(.paywall)
-                    },
-                    onRedeemCode: {
-                        presentOfferCodeRedemption()
-                    }
-                )
+            .listStyle(.insetGrouped)
+            .listSectionSpacing(10)
+            .task(id: followUpDeviceID) {
+                await followUpSettings.observe(deviceID: followUpDeviceID, codex: codex)
             }
-            SettingsUsageCard(connectCredentialDevice: connectCredentialDevice)
-            SettingsGPTAccountCard {
-                presentSettingsSheet(.macLoginInfo)
-            }
-            SettingsArchivedChatsCard()
-            SettingsAboutCard {
-                showAboutRemodex()
-            }
-            SettingsConnectionCard {
-                presentComputerNameSheet()
+            .task(id: focus) {
+                guard let focus else { return }
+                await Task.yield()
+                guard !Task.isCancelled else { return }
+                scroll.scrollTo(focus, anchor: .top)
             }
         }
-        .listStyle(.insetGrouped)
-        .listSectionSpacing(10)
         .font(AppFont.body())
         .tint(.primary)
-        .navigationTitle("Settings")
-        // Keep the About push anchored to SettingsView so custom List rows do
-        // not depend on NavigationLink behavior inside rebuilt sections.
+        .navigationTitle(category.title)
         .navigationDestination(isPresented: $isShowingAboutRemodex) {
             AboutRemodexView()
         }
-        .sheet(item: activeSheetBinding) { sheet in
+        .sheet(item: activeSheetBinding, onDismiss: openPendingPairing) { sheet in
             settingsSheetContent(for: sheet)
         }
         .offerCodeRedemption(isPresented: isPresentingOfferCodeRedemption) { result in
             handleOfferCodeRedemptionCompletion(result)
+        }
+    }
+
+    @ViewBuilder
+    private var categoryContent: some View {
+        switch category {
+        case .appearance:
+            SettingsAppearanceCard(appFontStyle: appFontStyleBinding)
+        case .notifications:
+            SettingsNotificationsCard()
+            SettingsGPTAccountCard {
+                presentSettingsSheet(.macLoginInfo)
+            }
+        case .devices:
+            if deviceManagement != nil {
+                Section {
+                    Button {
+                        presentSettingsSheet(.connections)
+                    } label: {
+                        SettingsLinkRow(title: String(localized: "Connections")) {
+                            RemodexIcon.image(systemName: "desktopcomputer")
+                        }
+                    }
+                    .id(SettingsSearchAnchor.connections)
+                }
+            }
+            SettingsConnectionCard(onForgetDevice: deviceManagement?.forgetDevice) {
+                presentComputerNameSheet()
+            }
+            SettingsBridgeVersionCard(checkedLatestBridgeVersion: $checkedLatestBridgeVersion) {
+                presentSettingsSheet(.commandReference)
+            }
+        case .accounts:
+            Section {
+                NavigationLink {
+                    SettingsCodexCredentialsView(connectDevice: connectCredentialDevice)
+                } label: {
+                    SettingsLinkRow(
+                        title: String(localized: "Codex Accounts"),
+                        subtitle: MyDevicesPresentation.currentCredentialLabel(from: codex),
+                        showsDisclosure: false
+                    ) {
+                        RemodexIcon.image(systemName: "person.crop.circle")
+                    }
+                }
+            }
+            .task(id: codex.isSessionReady ? codex.secureSession?.macDeviceId : nil) {
+                if codex.isSessionReady { await codex.refreshGPTAccountState() }
+            }
+            SettingsUsageCard()
+            if subscriptions.isBillingEnabled {
+                SettingsSubscriptionCard(
+                    onShowPaywall: { presentSettingsSheet(.paywall) },
+                    onRedeemCode: presentOfferCodeRedemption
+                )
+            }
+        case .conversation:
+            SettingsRuntimeDefaultsCard()
+            SettingsFollowUpBehaviorCard(settings: followUpSettings)
+                .id(SettingsSearchAnchor.followUpBehavior)
+            SettingsHistoryCard()
+            SettingsArchivedChatsCard()
+        case .about:
+            SettingsAboutCard {
+                isShowingAboutRemodex = true
+            }
         }
     }
 
@@ -139,6 +201,12 @@ struct SettingsView: View {
     @ViewBuilder
     private func settingsSheetContent(for sheet: SettingsSheet) -> some View {
         switch sheet {
+        case .connections:
+            if let deviceManagement {
+                deviceManagement.makeSheet { pendingPairingAction = $0 }
+                    .presentationDetents([.large])
+                    .presentationDragIndicator(.visible)
+            }
         case .computerName(let presentation):
             SettingsComputerNameSheet(
                 nickname: sidebarComputerNicknameBinding(for: presentation.deviceId),
@@ -154,6 +222,12 @@ struct SettingsView: View {
         }
     }
 
+    private func openPendingPairing() {
+        guard let action = pendingPairingAction else { return }
+        pendingPairingAction = nil
+        deviceManagement?.openPairing(action)
+    }
+
     private func handleOfferCodeRedemptionCompletion(_ result: Result<Void, Error>) {
         Task {
             if case .failure = result {
@@ -162,10 +236,6 @@ struct SettingsView: View {
                 await subscriptions.syncPurchasesAfterOfferCodeRedemption()
             }
         }
-    }
-
-    private func showAboutRemodex() {
-        isShowingAboutRemodex = true
     }
 
     private func presentSettingsSheet(_ sheet: SettingsSheet) {
@@ -236,12 +306,12 @@ private struct SettingsHistoryCard: View {
                 }
             }
             .pickerStyle(.menu)
+            .id(SettingsSearchAnchor.history)
         }
     }
 }
 
 private struct SettingsUsageCard: View {
-    let connectCredentialDevice: ((String) async throws -> Void)?
     @Environment(CodexService.self) private var codex
     @Environment(\.scenePhase) private var scenePhase
 
@@ -252,30 +322,20 @@ private struct SettingsUsageCard: View {
             title: String(localized: "Usage"),
             footer: String(localized: "Account-wide rate limits from your paired device.")
         ) {
-            NavigationLink {
-                SettingsCodexCredentialsView(connectDevice: connectCredentialDevice)
-            } label: {
-                SettingsLinkRow(title: String(localized: "Codex Accounts"), showsDisclosure: false) {
-                    RemodexIcon.image(systemName: "person.crop.circle")
-                }
-            }
-
             UsageStatusSummaryContent(
                 contextWindowUsage: nil,
                 showsContextWindowSection: false,
                 rateLimitBuckets: codex.rateLimitBuckets,
                 isLoadingRateLimits: codex.isLoadingRateLimits,
                 rateLimitsErrorMessage: codex.rateLimitsErrorMessage,
-                showsRateLimitHeader: false,
-                refreshControl: UsageStatusRefreshControl(
-                    title: String(localized: "Refresh"),
-                    isRefreshing: isRefreshing,
-                    action: refreshStatus
-                )
+                showsRateLimitHeader: false
             )
+            .id(SettingsSearchAnchor.usage)
             if let credits = codex.accountUsageCredits {
                 SettingsValueRow(title: String(localized: "Credit balance"), value: credits.displayBalance)
             }
+            SettingsButton(String(localized: "Refresh Usage"), isLoading: isRefreshing, action: refreshStatus)
+                .disabled(!codex.isConnected || codex.isLoadingRateLimits)
         }
         .task {
             await refreshStatusIfNeeded()
@@ -344,6 +404,7 @@ private struct SettingsAppearanceCard: View {
                 }
             }
             .buttonStyle(.plain)
+            .id(SettingsSearchAnchor.language)
 
             SettingsMenuPickerRow(
                 title: String(localized: "Font"),
@@ -353,6 +414,7 @@ private struct SettingsAppearanceCard: View {
                 },
                 selection: $appFontStyle
             )
+            .id(SettingsSearchAnchor.font)
 
             SettingsMenuPickerRow(
                 title: String(localized: "Font Size"),
@@ -360,6 +422,7 @@ private struct SettingsAppearanceCard: View {
                 options: AppFont.Size.allCases.map { SettingsMenuPickerOption(value: $0, title: $0.title) },
                 selection: $appFontSize
             )
+            .id(SettingsSearchAnchor.fontSize)
 
             SettingsMenuPickerRow(
                 title: String(localized: "Conversation Layout"),
@@ -367,6 +430,7 @@ private struct SettingsAppearanceCard: View {
                 options: ConversationLayout.allCases.map { SettingsMenuPickerOption(value: $0, title: $0.title) },
                 selection: $conversationLayout
             )
+            .id(SettingsSearchAnchor.layout)
 
             HStack {
                 Text("Message Bubble")
@@ -397,10 +461,12 @@ private struct SettingsAppearanceCard: View {
                 .accessibilityValue(selectedUserBubbleColor.title)
                 .tint(settingsAccentColor)
             }
+            .id(SettingsSearchAnchor.bubble)
 
             if GlassPreference.isSupported {
                 Toggle("Liquid Glass", isOn: $useLiquidGlass)
                     .tint(settingsToggleTintColor)
+                    .id(SettingsSearchAnchor.glass)
             }
 
             SettingsPetCompanionSection(settingsAccentColor: settingsAccentColor)
@@ -435,6 +501,7 @@ private struct SettingsPetCompanionSection: View {
                 }
             }
             .tint(settingsToggleTintColor)
+            .id(SettingsSearchAnchor.pet)
 
             if petStore.isEnabled {
                 if petStore.availablePets.isEmpty {
@@ -514,6 +581,7 @@ private struct SettingsNotificationsCard: View {
             footer: String(localized: "Local alerts work while Remodex can run in the background. Reliable alerts after iOS suspends the app require a configured push service.")
         ) {
             SettingsValueRow(title: String(localized: "Permission"), value: statusLabel)
+                .id(SettingsSearchAnchor.notifications)
 
             if codex.notificationAuthorizationStatus == .notDetermined {
                 SettingsButton(String(localized: "Allow Notifications")) {
@@ -574,6 +642,7 @@ private struct SettingsGPTAccountCard: View {
                     RemodexIcon.image(systemName: "waveform")
                 }
             }
+            .id(SettingsSearchAnchor.voice)
         }
     }
 }
@@ -581,31 +650,84 @@ private struct SettingsGPTAccountCard: View {
 private struct SettingsBridgeVersionCard: View {
     @Environment(CodexService.self) private var codex
     @Environment(\.scenePhase) private var scenePhase
+    @Binding var checkedLatestBridgeVersion: String?
     let onShowCommands: () -> Void
-    @State private var isUpdatingBridge = false
+    @State private var updateRequestID: UUID?
     @State private var bridgeUpdateMessage: String?
+    @State private var scheduledBridgeVersion: String?
+    @State private var scheduledRelayVersion: String?
+    @State private var updateConnectionGeneration: Int?
+    @State private var updatingBridgeDeviceId: String?
     @State private var bridgeUpdateFailed = false
+    @State private var isCheckingBridgeVersion = false
+    @State private var bridgeVersionCheckFailed = false
+    private var isUpdatingBridge: Bool { updateRequestID != nil || codex.linuxRelayUpdateMigration != nil }
 
     var body: some View {
         SettingsCard(
-            title: String(localized: "Bridge"),
+            title: String(localized: "Bridge and Relay"),
             footer: guidanceText
         ) {
-            SettingsValueRow(
-                title: String(localized: "Status"),
-                value: versionStatusLabel,
-                valueColor: versionStatusColor
-            )
+            Button {
+                Task {
+                    await checkBridgeVersion()
+                }
+            } label: {
+                HStack(spacing: 8) {
+                    SettingsValueRow(
+                        title: String(localized: "Status"),
+                        value: versionStatusLabel,
+                        valueColor: versionStatusColor
+                    )
+
+                    if isCheckingBridgeVersion {
+                        ProgressView()
+                            .controlSize(.small)
+                    } else {
+                        RemodexIcon.image(systemName: "arrow.clockwise")
+                            .font(AppFont.subheadline())
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(isCheckingBridgeVersion || isUpdatingBridge)
+            .accessibilityLabel(String(localized: "Check for Bridge and Relay Updates"))
+            .accessibilityValue(versionStatusLabel)
+            .id(SettingsSearchAnchor.bridgeVersion)
 
             SettingsValueRow(
-                title: String(localized: "Installed"),
+                title: String(localized: "Bridge Installed Version"),
                 value: installedVersionLabel,
-                valueColor: installedValueStyle,
+                valueColor: bridgeUpdateAvailable ? .orange : .primary,
                 usesMonospacedValue: true
             )
 
             SettingsValueRow(
-                title: String(localized: "Latest"),
+                title: String(localized: "Bridge Latest Version"),
+                value: latestVersionLabel,
+                usesMonospacedValue: true
+            )
+
+            SettingsValueRow(
+                title: String(localized: "Relay Running Version"),
+                value: runningRelayVersion ?? String(localized: "Unknown"),
+                valueColor: runningRelayUpdateAvailable ? .orange : .primary,
+                usesMonospacedValue: true
+            )
+
+            if let managedRelayVersion, managedRelayVersion != runningRelayVersion {
+                SettingsValueRow(
+                    title: String(localized: "Local Relay Installed Version"),
+                    value: managedRelayVersion,
+                    valueColor: localRelayUpdateAvailable ? .orange : .primary,
+                    usesMonospacedValue: true
+                )
+            }
+
+            SettingsValueRow(
+                title: String(localized: "Relay Latest Version"),
                 value: latestVersionLabel,
                 usesMonospacedValue: true
             )
@@ -616,7 +738,7 @@ private struct SettingsBridgeVersionCard: View {
                         await updateBridgeFromSettings()
                     }
                 }
-                .disabled(!codex.isConnected || isUpdatingBridge)
+                .disabled(!codex.isSessionReady || isUpdatingBridge || isCheckingBridgeVersion)
             }
 
             Link(destination: RemodexBridgeRelease.url) {
@@ -639,16 +761,38 @@ private struct SettingsBridgeVersionCard: View {
                     RemodexIcon.image(systemName: "terminal")
                 }
             }
+            .id(SettingsSearchAnchor.terminalCommands)
 
-            if let bridgeUpdateMessage {
+            if codex.linuxRelayUpdateMigration != nil {
+                SettingsInlineMessage(text: String(localized: "Updating the Linux bridge first. After it reconnects, Remodex will check its version and update the relay."))
+            } else if let bridgeUpdateMessage {
                 SettingsInlineMessage(
-                    text: bridgeUpdateMessage,
+                    text: hasFreshVersionsAfterUpdate && !bridgeUpdateFailed
+                        ? (verifiedVersionMessage ?? bridgeUpdateMessage) : bridgeUpdateMessage,
                     tint: bridgeUpdateFailed ? .orange : .secondary
                 )
             }
         }
         .task {
-            await codex.refreshBridgeVersionState()
+            await checkBridgeVersion()
+        }
+        .onChange(of: updateConfirmed) { _, confirmed in
+            guard confirmed else { return }
+            bridgeUpdateMessage = verifiedVersionMessage
+            scheduledBridgeVersion = nil
+            scheduledRelayVersion = nil
+            updateConnectionGeneration = nil
+        }
+        .onChange(of: codex.isSessionReady) { _, ready in
+            if ready { Task { await codex.refreshBridgeVersionState() } }
+        }
+        .onChange(of: codex.normalizedCurrentTrustedMacDeviceId) { _, _ in
+            scheduledBridgeVersion = nil
+            scheduledRelayVersion = nil
+            updateConnectionGeneration = nil
+            updatingBridgeDeviceId = nil
+            updateRequestID = nil
+            bridgeUpdateMessage = nil
         }
         .onChange(of: scenePhase) { _, phase in
             guard phase == .active else { return }
@@ -663,40 +807,48 @@ private struct SettingsBridgeVersionCard: View {
     }
 
     private var latestVersionLabel: String {
-        normalizedVersion(codex.latestBridgePackageVersion) ?? String(localized: "Unknown")
+        latestVersion ?? String(localized: "Unknown")
     }
 
     private var guidanceText: String? {
-        guard let installedVersion else {
+        if bridgeVersionCheckFailed {
+            return String(localized: "Could not check GitHub for bridge updates. Tap Status to try again.")
+        }
+
+        guard installedVersion != nil else {
             return String(localized: "Connect to your paired device to read the installed bridge version.")
         }
 
-        guard let latestVersion else {
-            return nil
+        if runningRelayVersion == nil {
+            return String(localized: "The connected Relay did not report its running version.")
         }
 
-        if installedVersion == latestVersion {
-            return String(localized: "Your bridge matches the latest published package.")
+        if runningRelayUpdateAvailable && !codex.relayCanInstallRelease {
+            return String(localized: "Update Relay on the device that hosts it.")
         }
 
-        if installedVersion.compare(latestVersion, options: .numeric) == .orderedAscending {
-            return String(localized: "A newer Remodex package is available.")
-        }
-
-        return String(localized: "This bridge is newer than the latest GitHub release.")
+        return nil
     }
 
     private var versionStatusColor: Color {
-        guard let installedVersion,
-              let latestVersion,
-              installedVersion.compare(latestVersion, options: .numeric) == .orderedAscending else {
+        if isCheckingBridgeVersion {
             return .secondary
         }
+        if bridgeVersionCheckFailed {
+            return .orange
+        }
 
-        return .orange
+        return hasAvailableUpdate ? .orange : .secondary
     }
 
     private var versionStatusLabel: String {
+        if isCheckingBridgeVersion {
+            return String(localized: "Checking…")
+        }
+        if bridgeVersionCheckFailed {
+            return String(localized: "Update check failed")
+        }
+
         guard let installedVersion else {
             return String(localized: "Unknown")
         }
@@ -705,71 +857,150 @@ private struct SettingsBridgeVersionCard: View {
             return String(localized: "Installed")
         }
 
-        if installedVersion == latestVersion {
-            return String(localized: "Up to date")
+        if hasAvailableUpdate {
+            return String(localized: "Update available")
         }
 
-        if installedVersion.compare(latestVersion, options: .numeric) == .orderedAscending {
-            return String(localized: "Update available")
+        guard let runningRelayVersion else {
+            return String(localized: "Relay version unavailable")
+        }
+
+        if installedVersion == latestVersion && runningRelayVersion == latestVersion {
+            return String(localized: "Up to date")
         }
 
         return String(localized: "Different build")
     }
 
     private var bridgeUpdateButtonTitle: String {
-        if let installedVersion,
-           let latestVersion,
-           installedVersion.compare(latestVersion, options: .numeric) == .orderedAscending {
+        if codex.relayCanInstallRelease {
+            return bridgeUpdateAvailable || localRelayUpdateAvailable || runningRelayUpdateAvailable
+                ? String(localized: "Update Local Bridge and Relay")
+                : String(localized: "Reinstall Local Bridge and Relay")
+        }
+        if bridgeUpdateAvailable {
             return String(localized: "Update Bridge on Device")
         }
 
         return String(localized: "Reinstall Bridge on Device")
     }
 
-    private var installedValueStyle: Color {
-        guard let installedVersion,
-              let latestVersion,
-              installedVersion.compare(latestVersion, options: .numeric) == .orderedAscending else {
-            return .primary
-        }
-
-        return .orange
-    }
-
     private var installedVersion: String? {
         normalizedVersion(codex.bridgeInstalledVersion)
     }
 
+    private var runningRelayVersion: String? {
+        normalizedVersion(codex.relayInstalledVersion)
+    }
+
+    private var managedRelayVersion: String? {
+        normalizedVersion(codex.managedRelayInstalledVersion)
+    }
+
     private var latestVersion: String? {
-        normalizedVersion(codex.latestBridgePackageVersion)
+        checkedLatestBridgeVersion ?? normalizedVersion(codex.latestBridgePackageVersion)
+    }
+
+    private var bridgeUpdateAvailable: Bool { hasNewVersion(after: installedVersion) }
+    private var runningRelayUpdateAvailable: Bool { hasNewVersion(after: runningRelayVersion) }
+    private var localRelayUpdateAvailable: Bool { hasNewVersion(after: managedRelayVersion) }
+
+    private var hasAvailableUpdate: Bool {
+        bridgeUpdateAvailable || runningRelayUpdateAvailable || localRelayUpdateAvailable
+    }
+
+    private var hasFreshVersionsAfterUpdate: Bool {
+        guard let updateConnectionGeneration, let updatingBridgeDeviceId else { return false }
+        return codex.isSessionReady && codex.secureSession?.macDeviceId == updatingBridgeDeviceId
+            && codex.streamRecoveryConnectionGeneration != updateConnectionGeneration
+            && codex.bridgeVersionConnectionGeneration == codex.streamRecoveryConnectionGeneration
+    }
+
+    private var verifiedVersionMessage: String? {
+        guard let installedVersion else { return nil }
+        if let relay = managedRelayVersion {
+            return String(localized: "Verified installed versions: bridge \(installedVersion), relay \(relay).")
+        }
+        return String(localized: "Verified installed bridge: \(installedVersion).")
+    }
+
+    private var updateConfirmed: Bool {
+        guard hasFreshVersionsAfterUpdate, let scheduledBridgeVersion,
+              version(installedVersion, meets: scheduledBridgeVersion) else { return false }
+        guard let scheduledRelayVersion else { return true }
+        return version(managedRelayVersion, meets: scheduledRelayVersion)
+    }
+
+    private func hasNewVersion(after installed: String?) -> Bool {
+        guard let installed, let latestVersion else { return false }
+        return !version(installed, meets: latestVersion)
+    }
+
+    private func version(_ installed: String?, meets target: String) -> Bool {
+        guard let installed else { return false }
+        return installed.compare(target, options: .numeric) != .orderedAscending
+    }
+
+    private func checkBridgeVersion() async {
+        guard !isCheckingBridgeVersion, !isUpdatingBridge else { return }
+        isCheckingBridgeVersion = true
+        bridgeVersionCheckFailed = false
+        defer { isCheckingBridgeVersion = false }
+
+        async let refreshInstalledVersions: Void = codex.refreshBridgeVersionState()
+        do {
+            checkedLatestBridgeVersion = try await RemodexBridgeRelease.fetchLatestVersion()
+        } catch {
+            bridgeVersionCheckFailed = true
+        }
+        await refreshInstalledVersions
     }
 
     private func updateBridgeFromSettings() async {
-        guard codex.isConnected else {
+        guard codex.isSessionReady, let deviceId = codex.secureSession?.macDeviceId else {
             bridgeUpdateFailed = true
             bridgeUpdateMessage = String(localized: "Connect to your paired device first.")
             return
         }
 
-        guard !isUpdatingBridge else {
+        guard !isUpdatingBridge, !isCheckingBridgeVersion else {
             return
         }
 
-        isUpdatingBridge = true
+        let requestID = UUID()
+        updateRequestID = requestID
+        defer { if updateRequestID == requestID { updateRequestID = nil } }
+        scheduledBridgeVersion = nil
+        scheduledRelayVersion = nil
+        updateConnectionGeneration = nil
         bridgeUpdateMessage = nil
         bridgeUpdateFailed = false
+        updatingBridgeDeviceId = deviceId
+        let includeRelay = codex.relayCanInstallRelease
+        let targetVersion = latestVersion
 
         do {
-            let handoffService = DesktopHandoffService(codex: codex)
-            try await handoffService.updateBridgePackageAndRestart()
-            bridgeUpdateFailed = false
-            bridgeUpdateMessage = String(localized: "Bridge update scheduled. Reconnecting after restart...")
+            let receipt = try await codex.updateBridgePackageAndRestart(includeRelay: includeRelay, targetVersion: targetVersion)
+            guard updateRequestID == requestID else { return }
+            switch receipt {
+            case .scheduled(let bridge, let relay, let generation):
+                updateConnectionGeneration = generation
+                scheduledBridgeVersion = normalizedVersion(bridge)
+                scheduledRelayVersion = normalizedVersion(relay)
+                bridgeUpdateMessage = scheduledRelayVersion == nil
+                    ? String(localized: "Bridge update scheduled. Reconnecting after restart...")
+                    : String(localized: "Bridge and Relay update scheduled. Reconnecting after restart...")
+            case .unconfirmed(let generation):
+                updateConnectionGeneration = generation
+                bridgeUpdateMessage = String(localized: "The device did not confirm the update. Check its installed version after reconnecting.")
+            case .verified(let bridge, let relay):
+                bridgeUpdateMessage = String(localized: "Verified installed versions: bridge \(bridge), relay \(relay).")
+            }
         } catch {
+            guard updateRequestID == requestID else { return }
             bridgeUpdateFailed = true
             bridgeUpdateMessage = error.localizedDescription
         }
-
-        isUpdatingBridge = false
     }
 
     private func normalizedVersion(_ value: String?) -> String? {
@@ -810,5 +1041,7 @@ private struct SettingsArchivedChatsCard: View {
     NavigationStack {
         SettingsView()
             .environment(CodexService())
+            .environment(SubscriptionService())
+            .environment(PetCompanionStore())
     }
 }

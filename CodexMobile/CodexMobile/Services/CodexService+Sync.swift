@@ -12,6 +12,10 @@ private final class BackgroundTaskIdentifierBox: @unchecked Sendable {
 }
 
 extension CodexService {
+    func isCurrentSyncConnection(_ generation: Int) -> Bool {
+        !Task.isCancelled && isSessionReady && streamRecoveryConnectionGeneration == generation
+    }
+
     struct RunningThreadCatchupOutcome: Equatable {
         let didRefreshTurnState: Bool
         let isRunning: Bool
@@ -40,9 +44,11 @@ extension CodexService {
         let watchIntervalForegroundNs: UInt64 = 2_000_000_000 * networkMultiplier
         let watchIntervalBackgroundNs: UInt64 = 15_000_000_000 * networkMultiplier
 
+        let generation = streamRecoveryConnectionGeneration
         threadListSyncTask = Task { [weak self] in
             while let self, !Task.isCancelled {
                 await self.syncThreadsList()
+                guard self.isCurrentSyncConnection(generation) else { return }
                 await self.refreshInactiveRunningBadgeThreads()
                 let interval = self.isAppInForeground ? listIntervalForegroundNs : listIntervalBackgroundNs
                 try? await Task.sleep(nanoseconds: interval)
@@ -139,10 +145,13 @@ extension CodexService {
             return
         }
 
+        let generation = streamRecoveryConnectionGeneration
         Task { @MainActor [weak self] in
-            guard let self else { return }
+            guard let self, self.isCurrentSyncConnection(generation) else { return }
             await self.syncThreadsList()
+            guard self.isCurrentSyncConnection(generation) else { return }
             await self.refreshInactiveRunningBadgeThreads()
+            guard self.isCurrentSyncConnection(generation) else { return }
             if let threadId = threadId ?? self.activeThreadId {
                 await self.syncActiveThreadState(threadId: threadId)
             }
@@ -155,11 +164,12 @@ extension CodexService {
             return
         }
 
+        let generation = streamRecoveryConnectionGeneration
         Task { @MainActor [weak self] in
-            guard let self else { return }
+            guard let self, self.isCurrentSyncConnection(generation) else { return }
             if let threadId = threadId ?? self.activeThreadId {
                 await self.syncActiveThreadState(threadId: threadId)
-                if forceHistoryRefresh {
+                if forceHistoryRefresh, self.isCurrentSyncConnection(generation) {
                     await self.syncThreadHistory(threadId: threadId, force: true)
                 }
             }
@@ -172,23 +182,24 @@ extension CodexService {
             return
         }
 
+        let generation = streamRecoveryConnectionGeneration
         Task { @MainActor [weak self] in
             if delayNanoseconds > 0 {
                 try? await Task.sleep(nanoseconds: delayNanoseconds)
             }
-            guard let self, self.isConnected, self.isInitialized else { return }
+            guard let self, self.isCurrentSyncConnection(generation) else { return }
             await self.syncThreadHistory(threadId: threadId, force: true)
         }
     }
 
     func syncThreadsList() async {
-        guard isConnected, isInitialized else {
-            return
-        }
+        let generation = streamRecoveryConnectionGeneration
+        guard isCurrentSyncConnection(generation) else { return }
 
         do {
             // Poll recent metadata only; listThreads() uses the same cap during reconnect/refresh.
             let catalog = try await fetchCoalescedServerThreads(limit: recentActiveThreadListLimit)
+            guard isCurrentSyncConnection(generation) else { return }
 
             reconcileLocalThreadsWithServer(
                 catalog.threads, nameRevision: catalog.nameRevision, deletionScope: catalog.deletionScope
@@ -198,6 +209,7 @@ extension CodexService {
             }
             debugSyncLog("sync thread/list active=\(catalog.threads.count) local=\(threads.count)")
         } catch {
+            guard isCurrentSyncConnection(generation) else { return }
             // A capped thread/list timing out while the socket still accepts writes is the
             // signature of a half-open connection: recover the transport instead of polling
             // a dead peer every cycle.
@@ -218,9 +230,11 @@ extension CodexService {
             return
         }
 
+        let generation = streamRecoveryConnectionGeneration
         do {
             try await loadThreadHistoryIfNeeded(threadId: threadId, forceRefresh: force)
         } catch {
+            guard isCurrentSyncConnection(generation) else { return }
             if shouldTreatAsThreadNotFound(error) {
                 // Do not archive on background sync alone.
                 // Some servers can temporarily fail thread/read for fresh or stale listeners.
@@ -237,7 +251,7 @@ extension CodexService {
         nameRevision: UInt64? = nil,
         deletionScope: String? = nil
     ) {
-        let localByID = Dictionary(uniqueKeysWithValues: threads.map { ($0.id, $0) })
+        let localByID = threadByID
         let serverThreadIDs = Set(serverThreads.map(\.id))
         let persistedArchivedIDs = locallyArchivedThreadIDs
         let persistedDeletedIDs = locallyDeletedThreadIDs
@@ -957,7 +971,11 @@ extension CodexService {
             let isRunning = threadHasActiveOrRunningTurn(normalizedThreadID)
             let effectiveShouldForceResume = shouldForceResume
                 || forcedRunningCatchupEscalationThreadIDs.contains(normalizedThreadID)
-            guard isRunning, effectiveShouldForceResume else {
+            // Foreground polling also runs for chats opened only for viewing.
+            // A forced resume there would acquire the writer after a read-only open.
+            let mayResume = resumedThreadIDs.contains(normalizedThreadID)
+                || usesOpenCodeRuntime(threadId: normalizedThreadID)
+            guard isRunning, effectiveShouldForceResume, mayResume else {
                 return RunningThreadCatchupOutcome(
                     didRefreshTurnState: didRefresh,
                     isRunning: isRunning,
@@ -1115,6 +1133,7 @@ extension CodexService {
     // Polls the currently displayed thread even while it is running so missed socket events can recover.
     // If the live snapshot fails, fall back to a history refresh instead of trusting stale running state.
     func syncActiveThreadState(threadId: String) async {
+        let generation = streamRecoveryConnectionGeneration
         var wasRunning = threadHasActiveOrRunningTurn(threadId)
         var didRunMirroredCatchup = false
         let shouldPreferDeferredClosedHydration = shouldDeferHeavyDisplayHydration(threadId: threadId)
@@ -1134,6 +1153,7 @@ extension CodexService {
                 threadId: threadId,
                 shouldForceResume: false
             )
+            guard isCurrentSyncConnection(generation) else { return }
             wasRunning = outcome.isRunning
             let shouldTrustClosedState = shouldTrustClosedStateAfterTurnRefresh(
                 threadId: threadId,
@@ -1158,6 +1178,7 @@ extension CodexService {
                 threadId: threadId,
                 shouldForceResume: shouldRunMirroredCatchup
             )
+            guard isCurrentSyncConnection(generation) else { return }
             didRunMirroredCatchup = outcome.didRunForcedResume
 
             guard !outcome.didRefreshTurnState || !outcome.isRunning else {
@@ -1171,9 +1192,10 @@ extension CodexService {
     }
 
     func refreshInactiveRunningBadgeThreads(limit: Int = 3) async {
+        let generation = streamRecoveryConnectionGeneration
         pruneRunningThreadWatchlist()
+        guard !runningThreadWatchByID.isEmpty else { return }
 
-        let availableThreadIDs = Set(threads.map(\.id))
         let candidateThreadIDs = runningThreadWatchByID.values
             .sorted { lhs, rhs in
                 lhs.expiresAt < rhs.expiresAt
@@ -1181,7 +1203,7 @@ extension CodexService {
             .map(\.threadId)
             .filter { threadId in
                 threadId != activeThreadId
-                    && availableThreadIDs.contains(threadId)
+                    && thread(for: threadId) != nil
                     && runningThreadIDs.contains(threadId)
             }
             .prefix(limit)
@@ -1189,12 +1211,14 @@ extension CodexService {
         for threadId in candidateThreadIDs {
             let wasRunning = threadHasActiveOrRunningTurn(threadId)
             let didRefresh = await refreshInFlightTurnState(threadId: threadId)
+            guard isCurrentSyncConnection(generation) else { return }
 
             guard !didRefresh || !wasRunning || !threadHasActiveOrRunningTurn(threadId) else {
                 continue
             }
 
             await syncThreadHistory(threadId: threadId, force: true)
+            guard isCurrentSyncConnection(generation) else { return }
             if !failedThreadIDs.contains(threadId) {
                 markReadyIfUnread(threadId: threadId)
             }
@@ -1203,8 +1227,11 @@ extension CodexService {
     }
 
     func pruneRunningThreadWatchlist(now: Date = Date()) {
-        runningThreadWatchByID = runningThreadWatchByID.filter { _, watch in
-            watch.expiresAt > now
+        let expiredThreadIDs = runningThreadWatchByID.compactMap { threadId, watch in
+            watch.expiresAt <= now ? threadId : nil
+        }
+        for threadId in expiredThreadIDs {
+            runningThreadWatchByID.removeValue(forKey: threadId)
         }
     }
 

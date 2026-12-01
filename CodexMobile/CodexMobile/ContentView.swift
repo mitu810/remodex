@@ -7,7 +7,7 @@
 import SwiftUI
 import UIKit
 
-private enum RootSheetRoute: Identifiable, Equatable {
+enum RootSheetRoute: Identifiable, Equatable {
     case bridgeUpdate(CodexBridgeUpdatePrompt)
     case whatsNew(version: String)
 
@@ -36,42 +36,43 @@ enum ContentNavigationRoute: Hashable {
     }
 }
 
-private struct MacContextTransitionSnapshot {
+struct MacContextTransitionSnapshot {
+    let deviceID: String?
     let selectedThread: CodexThread?
     let activeThreadId: String?
     let suppressAutomaticThreadSelection: Bool
 }
 
 struct ContentView: View {
-    @Environment(CodexService.self) private var codex
+    @Environment(CodexService.self) var codex
     @Environment(SubscriptionService.self) private var subscriptions
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
 
-    @State private var viewModel = ContentViewModel()
-    @State private var isSidebarOpen = false
+    @State var viewModel = ContentViewModel()
+    @State var isSidebarOpen = false
     @State private var sidebarDragOffset: CGFloat = 0
     @State private var isSidebarPrewarmed = false
-    @State private var selectedThread: CodexThread?
-    @State private var navigationPath: [ContentNavigationRoute] = []
-    @State private var isShowingManualScanner = false
-    @State private var isShowingMyMacsScanner = false
-    @State private var hasDismissedAutomaticScanner = false
-    @State private var scannerCanReturnToOnboarding = false
-    @State private var isShowingManualPairingEntry = false
-    @State private var manualPairingCode = ""
-    @State private var manualPairingErrorMessage: String?
-    @State private var isResolvingManualPairingCode = false
+    @State var selectedThread: CodexThread?
+    @State var navigationPath: [ContentNavigationRoute] = []
+    @State var isShowingManualScanner = false
+    @State var hasDismissedAutomaticScanner = false
+    @State var scannerCanReturnToOnboarding = false
+    @State var isShowingManualPairingEntry = false
+    @State var manualPairingCode = ""
+    @State var manualPairingErrorMessage: String?
+    @State var isResolvingManualPairingCode = false
     @State private var isSearchActive = false
-    @State private var isRetryingBridgeUpdate = false
-    @State private var isPreparingManualScanner = false
-    @State private var macSwitchTask: Task<Void, Never>?
+    @State var isRetryingBridgeUpdate = false
+    @State var isPreparingManualScanner = false
+    @State var macSwitchTask: Task<Void, Error>?
+    @State var macSwitchRequestID: UUID?
     @State private var isWakingSavedMacDisplay = false
     @State private var hasAttemptedAutomaticWakeSavedMacDisplay = false
-    @State private var threadCompletionBannerDismissTask: Task<Void, Never>?
+    @State var threadCompletionBannerDismissTask: Task<Void, Never>?
     @State private var whatsNewPresentationTask: Task<Void, Never>?
-    @State private var suppressAutomaticThreadSelection = false
+    @State var suppressAutomaticThreadSelection = false
     @State private var sidebarPrewarmTask: Task<Void, Never>?
     @State private var presentedRootSheet: RootSheetRoute?
     @State private var isWhatsNewPresentationReady = false
@@ -81,7 +82,7 @@ struct ContentView: View {
     @State private var sidebarGestureAutoCommitted = false
     @State private var sidebarSelectionSuppressedUntil: Date?
     @State private var activeNewChatDraftRoute: NewChatDraftRoute?
-    @State private var isOpeningNewChatFromSidebar = false
+    @State var isOpeningNewChatFromSidebar = false
     @State private var pendingQuickAction: RemodexQuickAction?
     @State private var threadIDsAwaitingInitialAssistantResponse: Set<String> = []
     // Settings is presented as a `fullScreenCover` instead of being pushed
@@ -90,9 +91,10 @@ struct ContentView: View {
     // chrome can interfere with navigation-stack pushes from buttons nested
     // inside the bar.
     @State private var isShowingSettingsCover = false
+    @State private var pendingSettingsPairingAction: SettingsPairingAction?
     @State private var isShowingDevicesSettingsSheet = false
-    @State private var displayIslandCoordinator = RemodexDisplayIslandCoordinator()
-    @AppStorage("codex.hasSeenOnboarding") private var hasSeenOnboarding = false
+    @State var displayIslandCoordinator = RemodexDisplayIslandCoordinator()
+    @AppStorage("codex.hasSeenOnboarding") var hasSeenOnboarding = false
     @AppStorage("codex.whatsNew.lastPresentedVersion") private var lastPresentedWhatsNewVersion = ""
 
     private let sidebarWidth: CGFloat = 330
@@ -238,7 +240,10 @@ struct ContentView: View {
                       !isShowingManualPairingEntry,
                       !viewModel.isAttemptingManualReconnect,
                       !viewModel.isSwitchingMac else { return }
-                Task { await codex.recoverConnectionAfterNetworkChange() }
+                Task {
+                    await codex.recoverConnectionAfterNetworkChange()
+                    await attemptSavedMacReconnectRecoveryIfNeeded()
+                }
             }
             .onChange(of: codex.isConnected) { wasConnected, isNowConnected in
                 debugSidebarLog("connection changed wasConnected=\(wasConnected) isConnected=\(isNowConnected)")
@@ -264,9 +269,6 @@ struct ContentView: View {
                 syncDisplayIsland()
             }
             .onChange(of: codex.runningThreadIDs) { _, _ in
-                syncDisplayIsland()
-            }
-            .onChange(of: displayIslandTimelineFingerprint) { _, _ in
                 syncDisplayIsland()
             }
             .onChange(of: codex.activeTurnIdByThread) { _, _ in
@@ -341,19 +343,13 @@ struct ContentView: View {
             // so the gear tap inside the iOS 26 `safeAreaBar` header always
             // surfaces a destination, even if push routing is being swallowed
             // by the Liquid Glass bar chrome.
-            .fullScreenCover(isPresented: $isShowingSettingsCover) {
+            .fullScreenCover(isPresented: $isShowingSettingsCover, onDismiss: openPairingAfterSettingsDismissal) {
                 settingsCoverContent
             }
             .sheet(isPresented: $isShowingDevicesSettingsSheet) {
-                MyDevicesSettingsSheet(
-                    isSwitchingMac: viewModel.isSwitchingMac,
-                    switchingDeviceId: viewModel.switchingMacDeviceId,
-                    switchNotice: viewModel.macSwitchNotice,
-                    onSelectDevice: switchToTrustedMac,
-                    onForgetDevice: forgetTrustedMac,
+                deviceConnectionsSheet(
                     onAddConnection: presentMyMacsScanner,
-                    onPairWithCode: presentMyMacsPairingCode,
-                    onCancelSwitch: cancelMacSwitch
+                    onPairWithCode: presentMyMacsPairingCode
                 )
                 .environment(codex)
                 .presentationDetents([.large])
@@ -363,25 +359,73 @@ struct ContentView: View {
 
     private var settingsCoverContent: some View {
         NavigationStack {
-            SettingsView(connectCredentialDevice: connectCredentialDevice)
-                .adaptiveNavigationBar()
-                .toolbar {
-                    ToolbarItem(placement: .topBarTrailing) {
-                        Button("Done") {
-                            isShowingSettingsCover = false
-                        }
+            SettingsView(
+                connectCredentialDevice: connectPairedDevice,
+                deviceManagement: settingsDeviceManagement,
+                onDone: { isShowingSettingsCover = false }
+            )
+            .adaptiveNavigationBar()
+        }
+    }
+
+    private var settingsDeviceManagement: SettingsDeviceManagement {
+        SettingsDeviceManagement(
+            forgetDevice: forgetTrustedMac,
+            makeSheet: { onPair in
+                deviceConnectionsSheet(onAddConnection: { onPair(.scan) }, onPairWithCode: { onPair(.code) })
+            },
+            openPairing: { action in
+                if isShowingSettingsCover {
+                    pendingSettingsPairingAction = action
+                    isShowingSettingsCover = false
+                } else {
+                    if navigationPath.last == .settings {
+                        navigationPath.removeLast()
+                    }
+                    openDevicePairing(action)
+                }
+            }
+        )
+    }
+
+    private func deviceConnectionsSheet(
+        onAddConnection: @escaping () -> Void, onPairWithCode: @escaping () -> Void
+    ) -> MyDevicesSettingsSheet {
+        MyDevicesSettingsSheet(
+            viewModel: viewModel,
+            onSelectDevice: switchToTrustedMac,
+            onReconnect: {
+                Task {
+                    guard !codex.isSessionReady else { return }
+                    if let deviceID = codex.normalizedCurrentTrustedMacDeviceId {
+                        switchToTrustedMac(deviceID)
+                    } else {
+                        await viewModel.toggleConnection(codex: codex)
                     }
                 }
+            },
+            onForgetDevice: forgetTrustedMac,
+            onAddConnection: onAddConnection,
+            onPairWithCode: onPairWithCode,
+            onCancelSwitch: cancelMacSwitch
+        )
+    }
+
+    private func openPairingAfterSettingsDismissal() {
+        guard let action = pendingSettingsPairingAction else { return }
+        pendingSettingsPairingAction = nil
+        openDevicePairing(action)
+    }
+
+    private func openDevicePairing(_ action: SettingsPairingAction) {
+        switch action {
+        case .scan: presentMyMacsScanner()
+        case .code: presentMyMacsPairingCode()
         }
     }
 
     private var rootContentWithBannerOverlay: some View {
         rootContentWithPresentations
-            .overlay {
-                if viewModel.isSwitchingMac {
-                    deviceSwitchingOverlay
-                }
-            }
             .overlay(alignment: .top) {
                 if let banner = codex.threadCompletionBanner {
                     ThreadCompletionBannerView(
@@ -399,41 +443,6 @@ struct ContentView: View {
                 }
             }
             .animation(.spring(response: 0.35, dampingFraction: 0.88), value: codex.threadCompletionBanner?.id)
-            .animation(.easeInOut(duration: 0.18), value: viewModel.isSwitchingMac)
-    }
-
-    private var deviceSwitchingOverlay: some View {
-        DeviceSwitchingOverlayView(
-            title: String(localized: "Switching device…"),
-            primaryStatus: switchingConnectionPhaseLabel,
-            secondaryStatus: switchingSecureStatusLabel,
-            deviceName: switchingDeviceName,
-            cancelTitle: viewModel.isCancellingMacSwitch ? "Cancelling..." : "Cancel",
-            isCancelDisabled: viewModel.isCancellingMacSwitch,
-            onCancel: cancelMacSwitch
-        )
-    }
-
-    private var switchingConnectionPhaseLabel: String? {
-        let label = codex.connectionPhaseDisplayLabel
-        return label == "Offline" ? nil : label
-    }
-
-    private var switchingSecureStatusLabel: String? {
-        codex.secureConnectionDisplayLabel
-    }
-
-    private var switchingDeviceName: String? {
-        guard let switchingMacDeviceId = viewModel.switchingMacDeviceId,
-              let trustedMac = codex.trustedMacRecord(for: switchingMacDeviceId) else {
-            return nil
-        }
-
-        return MyDevicesPresentation.rowModel(
-            for: trustedMac,
-            codex: codex,
-            switchingDeviceId: switchingMacDeviceId
-        ).primaryName
     }
 
     @ViewBuilder
@@ -486,21 +495,10 @@ struct ContentView: View {
         QRScannerView(
             onBack: scannerBackAction,
             onScan: { pairingPayload in
-                Task {
-                    isShowingManualScanner = false
-                    hasDismissedAutomaticScanner = false
-                    scannerCanReturnToOnboarding = false
-                    if isShowingMyMacsScanner {
-                        isShowingMyMacsScanner = false
-                        prepareForMacContextTransition()
-                        startScannedMacSwitch(pairingPayload)
-                    } else {
-                        await viewModel.connectToRelay(
-                            pairingPayload: pairingPayload,
-                            codex: codex
-                        )
-                    }
-                }
+                isShowingManualScanner = false
+                hasDismissedAutomaticScanner = true
+                scannerCanReturnToOnboarding = false
+                startScannedMacSwitch(pairingPayload)
             }
         )
     }
@@ -642,7 +640,7 @@ struct ContentView: View {
         case .thread(let threadID):
             nativeThreadDestination(threadID: threadID)
         case .settings:
-            SettingsView(connectCredentialDevice: connectCredentialDevice)
+            SettingsView(connectCredentialDevice: connectPairedDevice, deviceManagement: settingsDeviceManagement)
                 .adaptiveNavigationBar()
         case .terminal(let preferredWorkingDirectory):
             TerminalScreen(preferredWorkingDirectory: preferredWorkingDirectory)
@@ -736,9 +734,7 @@ struct ContentView: View {
         SidebarConnectionEmptyStateFooter(
             statusMessage: codex.lastErrorMessage,
             canForgetPair: codex.hasReconnectCandidate && !codex.isConnected,
-            onForgetPair: {
-                codex.forgetReconnectCandidate()
-            }
+            onForgetPair: forgetReconnectCandidate
         )
     }
 
@@ -949,6 +945,9 @@ struct ContentView: View {
             && hasSeenOnboarding
             && !isShowingManualScanner
             && !isShowingManualPairingEntry
+            && macSwitchTask == nil
+            && !viewModel.isAttemptingManualReconnect
+            && !viewModel.isAttemptingAutoReconnect
             && canWakeSavedMacDisplay
             && codex.supportsDisplayWake
             && !hasAttemptedAutomaticWakeSavedMacDisplay
@@ -965,27 +964,16 @@ struct ContentView: View {
         }
     }
 
-    // Gives the saved local Mac one silent wake attempt before exposing the manual wake affordance.
-    private func attemptAutomaticWakeSavedMacDisplayIfNeeded() async {
-        guard shouldAttemptAutomaticWakeSavedMacDisplay else {
-            return
-        }
-
-        hasAttemptedAutomaticWakeSavedMacDisplay = true
-        await performSavedMacDisplayWakeAttempt(cancelAutoReconnectBeforeWake: false)
-    }
-
-    // Keeps foreground reconnect and the one-shot wake fallback in the same guarded path.
-    private func attemptSavedMacReconnectRecoveryIfNeeded() async {
-        guard scenePhase == .active,
-              hasSeenOnboarding,
-              !isShowingManualScanner,
-              !isShowingManualPairingEntry else {
-            return
-        }
-
-        await attemptAutomaticWakeSavedMacDisplayIfNeeded()
+    // Wake uses the connection established by recovery, so it cannot open a competing socket.
+    func attemptSavedMacReconnectRecoveryIfNeeded() async {
+        guard scenePhase == .active, hasSeenOnboarding,
+              !isShowingManualScanner, !isShowingManualPairingEntry, macSwitchTask == nil else { return }
+        let wakeTarget = shouldAttemptAutomaticWakeSavedMacDisplay ? codex.normalizedCurrentTrustedMacDeviceId : nil
+        if wakeTarget != nil { hasAttemptedAutomaticWakeSavedMacDisplay = true }
         await viewModel.attemptAutoReconnectOnForegroundIfNeeded(codex: codex)
+        if let wakeTarget, codex.hasReadySession(for: wakeTarget), codex.supportsDisplayWake {
+            try? await DesktopHandoffService(codex: codex).wakeDisplay()
+        }
     }
 
     // Resets the once-per-cycle wake gate after a fresh connection, pairing change, or app background.
@@ -993,32 +981,19 @@ struct ContentView: View {
         hasAttemptedAutomaticWakeSavedMacDisplay = false
     }
 
-    // Uses a temporary bridge request to wake display sleep, then unlocks the manual button only if that fails.
     private func wakeSavedMacDisplay() {
-        Task { @MainActor in
-            await performSavedMacDisplayWakeAttempt(cancelAutoReconnectBeforeWake: true)
-        }
-    }
-
-    // Sends one wake pulse over the best remembered pairing path without hiding the manual wake affordance.
-    private func performSavedMacDisplayWakeAttempt(cancelAutoReconnectBeforeWake: Bool) async {
-        guard codex.supportsDisplayWake, !isWakingSavedMacDisplay else { return }
+        guard !isWakingSavedMacDisplay, let target = codex.normalizedCurrentTrustedMacDeviceId else { return }
         isWakingSavedMacDisplay = true
-
-        defer { isWakingSavedMacDisplay = false }
-
-        do {
-            if cancelAutoReconnectBeforeWake {
-                await viewModel.stopAutoReconnectForManualRetry(codex: codex)
-            }
-            let handoffService = DesktopHandoffService(codex: codex)
-            try await handoffService.wakeDisplay()
-            if codex.isConnected {
+        Task { @MainActor in
+            defer { isWakingSavedMacDisplay = false }
+            do {
+                try await connectPairedDevice(target)
+                guard codex.hasReadySession(for: target), codex.supportsDisplayWake else { return }
+                try await DesktopHandoffService(codex: codex).wakeDisplay()
                 codex.schedulePostConnectSyncPass(preferredThreadId: codex.activeThreadId)
+            } catch {
+                // A failed wake leaves the saved pairing available for another attempt.
             }
-        } catch {
-            // Wake failures are expected when the Mac has already gone past display sleep,
-            // so keep automatic reconnect alive instead of surfacing sticky composer errors.
         }
     }
 
@@ -1193,12 +1168,12 @@ struct ContentView: View {
         }
     }
 
-    private func closeSidebar() {
+    func closeSidebar() {
         HapticFeedback.shared.triggerImpactFeedback(style: .light)
         setSidebar(open: false)
     }
 
-    private func openThreadFromSidebar(_ thread: CodexThread) {
+    func openThreadFromSidebar(_ thread: CodexThread) {
         guard !shouldSuppressSidebarSelection() else {
             debugSidebarLog("openThread suppressed by close swipe id=\(thread.id)")
             return
@@ -1432,11 +1407,13 @@ struct ContentView: View {
             return true
         }
 
-        if viewModel.isAttemptingAutoReconnect || shouldShowReconnectShell || isPreparingManualScanner {
+        if viewModel.isSwitchingMac || viewModel.isAttemptingAutoReconnect || shouldShowReconnectShell || isPreparingManualScanner {
             return false
         }
 
-        return !codex.hasReconnectCandidate && !hasDismissedAutomaticScanner
+        return !codex.hasReconnectCandidate
+            && codex.trustedMacRegistry.records.isEmpty
+            && !hasDismissedAutomaticScanner
     }
 
     // Shows the remembered pairing shell while a saved pairing can still be retried.
@@ -1765,7 +1742,7 @@ struct ContentView: View {
         syncRootSheetPresentationIfNeeded()
     }
 
-    private func dismissPresentedRootSheet() {
+    func dismissPresentedRootSheet() {
         guard let dismissedRoute = presentedRootSheet else {
             return
         }
@@ -1784,450 +1761,6 @@ struct ContentView: View {
         isWhatsNewPresentationReady = false
     }
 
-    private func bridgeUpdateSheet(prompt: CodexBridgeUpdatePrompt) -> some View {
-        BridgeUpdateSheet(
-            prompt: prompt,
-            isRetrying: isRetryingBridgeUpdate,
-            onRetry: {
-                retryBridgeConnectionAfterUpdate()
-            },
-            onScanNewQR: {
-                presentManualScannerForBridgeRecovery()
-            },
-            onDismiss: {
-                dismissPresentedRootSheet()
-            }
-        )
-        .presentationDetents([.medium, .large])
-        .presentationDragIndicator(.visible)
-    }
-
-    private func whatsNewSheet(version: String) -> some View {
-        WhatsNewSheet(
-            version: version,
-            onDismiss: {
-                dismissPresentedRootSheet()
-            }
-        )
-        .presentationDetents([.large])
-        .presentationDragIndicator(.visible)
-    }
-
-    // Re-tries the saved relay session after the user updates the Mac package.
-    private func retryBridgeConnectionAfterUpdate() {
-        guard !isRetryingBridgeUpdate else {
-            return
-        }
-
-        isRetryingBridgeUpdate = true
-
-        Task {
-            if codex.isConnected {
-                dismissPresentedRootSheet()
-                await codex.refreshBridgeVersionState()
-                return
-            }
-            await viewModel.toggleConnection(codex: codex)
-            await MainActor.run {
-                isRetryingBridgeUpdate = false
-            }
-        }
-    }
-
-    // Switches the user back to the QR path when the old relay session is no longer useful.
-    private func presentManualScannerForBridgeRecovery() {
-        guard !isShowingManualScanner else {
-            return
-        }
-
-        hasDismissedAutomaticScanner = false
-        scannerCanReturnToOnboarding = false
-        isShowingManualScanner = true
-        dismissPresentedRootSheet()
-
-        Task {
-            await viewModel.stopAutoReconnectForManualScan(codex: codex)
-        }
-    }
-
-    // Shows pairing recovery immediately and tears down any stale reconnect in the background.
-    private func presentManualScannerAfterStoppingReconnect() {
-        guard !isShowingManualScanner else {
-            return
-        }
-
-        hasDismissedAutomaticScanner = false
-        scannerCanReturnToOnboarding = false
-        isShowingManualScanner = true
-
-        Task {
-            await viewModel.stopAutoReconnectForManualScan(codex: codex)
-        }
-    }
-
-    private func presentMyMacsScanner() {
-        hasDismissedAutomaticScanner = true
-        isShowingMyMacsScanner = true
-        presentManualScannerAfterStoppingReconnect()
-    }
-
-    private func presentMyMacsPairingCode() {
-        hasDismissedAutomaticScanner = true
-        isShowingMyMacsScanner = true
-        presentManualPairingEntryAfterStoppingReconnect()
-    }
-
-    // Re-opens the scanner after the user backed out to the empty state without a saved pairing.
-    private func presentAutomaticScanner() {
-        withAnimation {
-            hasDismissedAutomaticScanner = false
-        }
-    }
-
-    // Hides the scanner without forcing the user straight back into the camera on the next render pass.
-    private func dismissScannerToHome() {
-        withAnimation {
-            isShowingManualScanner = false
-            isShowingMyMacsScanner = false
-            hasDismissedAutomaticScanner = true
-            scannerCanReturnToOnboarding = false
-        }
-    }
-
-    // Lets first-run pairing step back into onboarding without changing later recovery flows.
-    private func returnFromScannerToOnboarding() {
-        codex.shouldAutoReconnectOnForeground = false
-        codex.connectionRecoveryState = .idle
-        codex.lastErrorMessage = nil
-
-        withAnimation {
-            isShowingManualScanner = false
-            isShowingMyMacsScanner = false
-            hasDismissedAutomaticScanner = false
-            scannerCanReturnToOnboarding = false
-            hasSeenOnboarding = false
-        }
-    }
-
-    // Keeps QR and code recovery as one quiet secondary row under the main reconnect CTA.
-    private var reconnectSecondaryActions: some View {
-        HStack(spacing: 10) {
-            secondaryReconnectActionButton(String(localized: "New QR Code")) {
-                presentManualScannerAfterStoppingReconnect()
-            }
-            .disabled(isPreparingManualScanner)
-
-            secondaryReconnectActionButton(String(localized: "Pair with Code")) {
-                presentManualPairingEntryAfterStoppingReconnect()
-            }
-            .disabled(isPreparingManualScanner || isResolvingManualPairingCode)
-        }
-    }
-
-    // Keeps the destructive saved-pair action visually separate from the reconnect controls.
-    private var reconnectFooterAction: some View {
-        Button("Forget Pair") {
-            codex.forgetReconnectCandidate()
-        }
-        .font(AppFont.caption(weight: .semibold))
-        .foregroundStyle(.secondary)
-        .buttonStyle(.plain)
-    }
-
-    // Mirrors the reconnect button corner language in a lighter outline-only treatment.
-    private func secondaryReconnectActionButton(_ title: String, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Text(title)
-                .font(AppFont.subheadline(weight: .semibold))
-                .frame(maxWidth: .infinity)
-                .padding(.horizontal, 14)
-                .padding(.vertical, 12)
-        }
-        .foregroundStyle(.primary)
-        .background(
-            RoundedRectangle(cornerRadius: 18, style: .continuous)
-                .stroke(Color.primary.opacity(0.14), lineWidth: 1)
-        )
-        .buttonStyle(.plain)
-    }
-
-    // Opens manual code entry directly from the home state so the scanner stays QR-only.
-    private func presentManualPairingEntryAfterStoppingReconnect() {
-        guard !isResolvingManualPairingCode else {
-            return
-        }
-
-        manualPairingErrorMessage = nil
-        let clipboardString = UIPasteboard.general.string?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        if !clipboardString.isEmpty {
-            manualPairingCode = clipboardString
-        }
-        isShowingManualPairingEntry = true
-
-        Task {
-            await viewModel.stopAutoReconnectForManualScan(codex: codex)
-        }
-    }
-
-    private func submitManualPairingCode() {
-        guard !isResolvingManualPairingCode else {
-            return
-        }
-
-        let pendingCode = manualPairingCode.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !pendingCode.isEmpty else {
-            manualPairingErrorMessage = String(localized: "Enter a valid pairing code.")
-            return
-        }
-        isResolvingManualPairingCode = true
-        manualPairingErrorMessage = nil
-
-        Task { @MainActor in
-            defer { isResolvingManualPairingCode = false }
-
-            await viewModel.stopAutoReconnectForManualScan(codex: codex)
-
-            do {
-                let pairingPayload: CodexPairingQRPayload
-                switch validatePairingQRCode(pendingCode) {
-                case .success(let payload):
-                    pairingPayload = payload
-                case .shortCode(let code):
-                    pairingPayload = try await codex.resolvePairingCode(code)
-                case .scanError(let message):
-                    throw CodexSecureTransportError.invalidQR(message)
-                case .bridgeUpdateRequired(let prompt):
-                    codex.bridgeUpdatePrompt = prompt
-                    return
-                }
-
-                isShowingManualPairingEntry = false
-                manualPairingCode = ""
-                withAnimation {
-                    hasSeenOnboarding = true
-                    isShowingManualScanner = false
-                    hasDismissedAutomaticScanner = true
-                    scannerCanReturnToOnboarding = false
-                }
-                if isShowingMyMacsScanner {
-                    isShowingMyMacsScanner = false
-                    prepareForMacContextTransition()
-                    startScannedMacSwitch(pairingPayload)
-                    return
-                }
-                await viewModel.connectToRelay(
-                    pairingPayload: pairingPayload,
-                    codex: codex
-                )
-            } catch {
-                manualPairingErrorMessage = error.localizedDescription
-            }
-        }
-    }
-
-    private func startNewThreadFromMissingNotificationAlert() async {
-        do {
-            let thread = try await codex.startThread()
-            selectedThread = thread
-        } catch {
-            codex.lastErrorMessage = codex.userFacingTurnErrorMessage(from: error)
-        }
-    }
-
-    // Auto-hides the banner unless the user taps through to the finished chat first.
-    private func scheduleThreadCompletionBannerDismiss(for banner: CodexThreadCompletionBanner?) {
-        threadCompletionBannerDismissTask?.cancel()
-
-        guard let banner else {
-            threadCompletionBannerDismissTask = nil
-            return
-        }
-
-        threadCompletionBannerDismissTask = Task {
-            try? await Task.sleep(nanoseconds: 4_000_000_000)
-            guard !Task.isCancelled else { return }
-            await MainActor.run {
-                if codex.threadCompletionBanner?.id == banner.id {
-                    codex.threadCompletionBanner = nil
-                }
-            }
-        }
-    }
-
-    // Lets the user jump straight to the chat that produced the ready sidebar badge.
-    private func openCompletedThreadFromBanner(_ banner: CodexThreadCompletionBanner) {
-        threadCompletionBannerDismissTask?.cancel()
-        codex.threadCompletionBanner = nil
-        clearDisplayIslandOutcome(for: banner.threadId)
-        syncDisplayIsland()
-
-        guard let thread = codex.threads.first(where: { $0.id == banner.threadId }) else {
-            return
-        }
-
-        openThreadFromSidebar(thread)
-    }
-
-    private func dismissThreadCompletionBanner() {
-        if let banner = codex.threadCompletionBanner {
-            clearDisplayIslandOutcome(for: banner.threadId)
-        }
-        threadCompletionBannerDismissTask?.cancel()
-        codex.threadCompletionBanner = nil
-        syncDisplayIsland()
-    }
-
-    private func clearDisplayIslandOutcome(for threadId: String) {
-        displayIslandCoordinator.clearOutcome(
-            for: threadId,
-            codex: codex
-        )
-    }
-
-    private func syncDisplayIsland() {
-        displayIslandCoordinator.sync(codex: codex)
-    }
-
-    private var displayIslandTimelineFingerprint: String {
-        displayIslandCoordinator.timelineFingerprint(codex: codex)
-    }
-
-    // Keeps selected thread coherent with server list updates.
-    private func syncSelectedThread(with threads: [CodexThread]) {
-        guard !isOpeningNewChatFromSidebar else { return }
-
-        if let selected = selectedThread,
-           !threads.contains(where: { $0.id == selected.id }) {
-            if codex.activeThreadId == selected.id {
-                return
-            }
-            selectedThread = codex.pendingNotificationOpenThreadID == nil ? threads.first : nil
-            return
-        }
-
-        if let selected = selectedThread,
-           let refreshed = threads.first(where: { $0.id == selected.id }) {
-            selectedThread = refreshed
-            return
-        }
-
-        if selectedThread == nil,
-           codex.activeThreadId == nil,
-           !suppressAutomaticThreadSelection,
-           codex.pendingNotificationOpenThreadID == nil,
-           let first = threads.first {
-            selectedThread = first
-        }
-    }
-
-    private func prepareForMacContextTransition() {
-        hasDismissedAutomaticScanner = true
-        suppressAutomaticThreadSelection = true
-        selectedThread = nil
-        codex.activeThreadId = nil
-        if isSidebarOpen {
-            closeSidebar()
-        }
-    }
-
-    private func captureMacContextTransitionSnapshot() -> MacContextTransitionSnapshot {
-        MacContextTransitionSnapshot(
-            selectedThread: selectedThread,
-            activeThreadId: codex.activeThreadId,
-            suppressAutomaticThreadSelection: suppressAutomaticThreadSelection
-        )
-    }
-
-    // Restores the chat selection only when the service kept an existing Mac alive after a failed saved-device switch.
-    private func restoreMacContextTransitionSnapshotIfStillConnected(_ snapshot: MacContextTransitionSnapshot) {
-        guard codex.isConnected || codex.isInitialized else {
-            return
-        }
-
-        if let selectedThread = snapshot.selectedThread {
-            self.selectedThread = codex.threads.first(where: { $0.id == selectedThread.id }) ?? selectedThread
-        } else {
-            self.selectedThread = nil
-        }
-        codex.activeThreadId = snapshot.activeThreadId
-        suppressAutomaticThreadSelection = snapshot.suppressAutomaticThreadSelection
-    }
-
-    private func connectCredentialDevice(_ deviceID: String) async throws {
-        if codex.isConnected, codex.secureSession?.macDeviceId == deviceID { return }
-        try await viewModel.switchToTrustedMac(deviceId: deviceID, codex: codex, interruptActiveTurns: false)
-    }
-
-    private func switchToTrustedMac(_ deviceId: String) {
-        guard !viewModel.isSwitchingMac else {
-            return
-        }
-        let contextTransitionSnapshot = captureMacContextTransitionSnapshot()
-        prepareForMacContextTransition()
-        macSwitchTask = Task {
-            do {
-                try await viewModel.switchToTrustedMac(deviceId: deviceId, codex: codex)
-                await MainActor.run {
-                    navigationPath.removeAll()
-                }
-            } catch {
-                await MainActor.run {
-                    restoreMacContextTransitionSnapshotIfStillConnected(contextTransitionSnapshot)
-                }
-            }
-            await MainActor.run {
-                macSwitchTask = nil
-            }
-        }
-    }
-
-    private func startScannedMacSwitch(_ pairingPayload: CodexPairingQRPayload) {
-        guard !viewModel.isSwitchingMac else {
-            return
-        }
-
-        macSwitchTask = Task {
-            do {
-                try await viewModel.switchToScannedMac(
-                    pairingPayload: pairingPayload,
-                    codex: codex
-                )
-                await MainActor.run {
-                    navigationPath.removeAll()
-                }
-            } catch {
-                // Error is already exposed through CodexService state.
-            }
-            await MainActor.run {
-                macSwitchTask = nil
-            }
-        }
-    }
-
-    private func cancelMacSwitch() {
-        guard let macSwitchTask else {
-            return
-        }
-
-        macSwitchTask.cancel()
-        Task {
-            await viewModel.requestMacSwitchCancellation(codex: codex)
-        }
-    }
-
-    private func forgetTrustedMac(_ deviceId: String) {
-        let isCurrentTrustedMac = codex.normalizedCurrentTrustedMacDeviceId == deviceId
-        if isCurrentTrustedMac {
-            prepareForMacContextTransition()
-            Task {
-                await codex.disconnect()
-                codex.forgetTrustedMac(deviceId: deviceId)
-            }
-            return
-        }
-
-        codex.forgetTrustedMac(deviceId: deviceId)
-    }
 }
 
 private struct NewChatOpeningStateView: View {

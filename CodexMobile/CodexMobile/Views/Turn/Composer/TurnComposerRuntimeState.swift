@@ -40,12 +40,11 @@ struct TurnComposerRuntimeState: Equatable {
         reasoningDisplayOptions: [TurnComposerReasoningDisplayOption]
     ) -> TurnComposerRuntimeState {
         let inheritsServiceTier = codex.inheritsOwnerServiceTier(for: threadId)
+        let effort = codex.selectedReasoningEffortForSelectedModel(threadId: threadId)
         return TurnComposerRuntimeState(
             reasoningDisplayOptions: reasoningDisplayOptions,
-            effectiveReasoningEffort: codex.selectedReasoningEffortForSelectedModel(threadId: threadId),
-            selectedReasoningEffort: codex.threadRuntimeOverride(for: threadId)?.overridesReasoning == true
-                ? codex.threadRuntimeOverride(for: threadId)?.reasoningEffort
-                : codex.selectedReasoningEffort,
+            effectiveReasoningEffort: effort,
+            selectedReasoningEffort: effort,
             reasoningMenuDisabled: reasoningDisplayOptions.isEmpty
                 || codex.selectedModelOption(threadId: threadId) == nil,
             selectedServiceTier: codex.effectiveServiceTier(for: threadId),

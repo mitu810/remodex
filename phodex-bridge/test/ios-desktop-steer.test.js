@@ -4,6 +4,7 @@ const os = require("node:os");
 const path = require("node:path");
 const { execFileSync } = require("node:child_process");
 const test = require("node:test");
+const { sliceSwiftBetween } = require("./helpers/swift-slice");
 
 test("iOS recovers a definitively ended Desktop steer without replaying uncertain delivery", {
   skip: process.platform !== "darwin" ? "requires the macOS Swift compiler" : false,
@@ -14,11 +15,9 @@ test("iOS recovers a definitively ended Desktop steer without replaying uncertai
   const mobile = path.resolve(__dirname, "../../CodexMobile/CodexMobile");
   const viewModel = fs.readFileSync(path.join(mobile, "Views/Turn/Core/TurnViewModel.swift"), "utf8");
   const extracted = path.join(directory, "Steer.swift");
-  const steer = viewModel.slice(viewModel.indexOf("    func steerQueuedDraft("),
-    viewModel.indexOf("    func resumeQueueAndFlushIfPossible("));
+  const steer = sliceSwiftBetween(viewModel, "    func steerQueuedDraft(", "    func resumeQueueAndFlushIfPossible(", "TurnViewModel.steerQueuedDraft");
   const service = fs.readFileSync(path.join(mobile, "Services/CodexService+ThreadsTurns.swift"), "utf8");
-  const failure = service.slice(service.indexOf("    func handleSteerFailure("),
-    service.indexOf("    // Some server versions expect"));
+  const failure = sliceSwiftBetween(service, "    func handleSteerFailure(", "    // Some server versions expect", "CodexService.handleSteerFailure");
   fs.writeFileSync(extracted,
     `import Foundation\nextension TurnViewModel {\n${steer}\n}\nextension CodexService {\n${failure}\n}`);
   const binary = path.join(directory, "desktop-steer");

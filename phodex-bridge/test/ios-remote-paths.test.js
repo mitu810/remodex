@@ -4,6 +4,7 @@ const os = require("node:os");
 const path = require("node:path");
 const { execFileSync } = require("node:child_process");
 const test = require("node:test");
+const { sliceSwiftBetween } = require("./helpers/swift-slice");
 
 test("iOS routes threads and labels projects using paths from the paired host", {
   skip: process.platform !== "darwin" ? "requires the macOS Swift compiler" : false,
@@ -14,28 +15,18 @@ test("iOS routes threads and labels projects using paths from the paired host", 
   const mobile = path.resolve(__dirname, "../../CodexMobile/CodexMobile");
   const turns = fs.readFileSync(path.join(mobile, "Services/CodexService+ThreadsTurns.swift"), "utf8");
   const file = path.join(directory, "ProjectBinding.swift");
-  const start = turns.indexOf("enum CodexThreadStartProjectBinding {");
-  const end = turns.indexOf("struct ThreadCatalogSnapshot", start);
-  assert.ok(start >= 0 && end > start);
+  const bindingSlice = sliceSwiftBetween(turns, "enum CodexThreadStartProjectBinding {", "struct ThreadCatalogSnapshot", "CodexThreadStartProjectBinding");
   const preview = fs.readFileSync(path.join(mobile, "Views/Turn/Messages/WorkspaceImagePreview.swift"), "utf8");
-  const links = preview.indexOf("enum WorkspaceFileLinkResolver {");
-  const view = preview.indexOf("private struct WorkspacePreviewChromeButton:", links);
-  assert.ok(links >= 0 && view > links);
+  const linksSlice = sliceSwiftBetween(preview, "enum WorkspaceFileLinkResolver {", "private struct WorkspacePreviewChromeButton:", "WorkspaceFileLinkResolver");
   const downloads = fs.readFileSync(path.join(mobile, "Services/CodexService+WorkspaceDownloads.swift"), "utf8");
-  const downloadType = downloads.indexOf("nonisolated struct WorkspaceFileDownload");
-  const downloadService = downloads.indexOf("private struct WorkspaceFileChunk", downloadType);
-  assert.ok(downloadType >= 0 && downloadService > downloadType);
+  const downloadSlice = sliceSwiftBetween(downloads, "nonisolated struct WorkspaceFileDownload", "private struct WorkspaceFileChunk", "WorkspaceFileDownload");
   const routing = fs.readFileSync(path.join(mobile, "Services/CodexService+ThreadProjectRouting.swift"), "utf8");
-  const applying = routing.indexOf("    func applyingAuthoritativeProjectPath(");
-  const nextMethod = routing.indexOf("    // Lets tool-call telemetry", applying);
-  assert.ok(applying >= 0 && nextMethod > applying);
+  const routingSlice = sliceSwiftBetween(routing, "    func applyingAuthoritativeProjectPath(", "    // Lets tool-call telemetry", "applyingAuthoritativeProjectPath");
   const terminal = fs.readFileSync(path.join(mobile, "Services/Terminal/CodexService+Terminal.swift"), "utf8");
-  const shellCommand = terminal.indexOf("    private func shellChangeDirectoryCommand(");
-  const afterCommand = terminal.indexOf("    private func terminalErrorText(", shellCommand);
-  assert.ok(shellCommand >= 0 && afterCommand > shellCommand);
+  const shellSlice = sliceSwiftBetween(terminal, "    private func shellChangeDirectoryCommand(", "    private func terminalErrorText(", "shellChangeDirectoryCommand");
   fs.writeFileSync(file, [
-    "import Foundation", turns.slice(start, end), preview.slice(links, view), downloads.slice(downloadType, downloadService),
-    "extension RoutingState {", routing.slice(applying, nextMethod), terminal.slice(shellCommand, afterCommand),
+    "import Foundation", bindingSlice, linksSlice, downloadSlice,
+    "extension RoutingState {", routingSlice, shellSlice,
     "func directoryCommand(_ path: String) -> String? { shellChangeDirectoryCommand(for: path) }", "}",
   ].join("\n"));
   const binary = path.join(directory, "remote-paths");

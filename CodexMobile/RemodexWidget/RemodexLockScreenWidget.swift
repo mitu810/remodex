@@ -108,272 +108,251 @@ struct RemodexDisplayIslandLiveActivity: Widget {
     var body: some WidgetConfiguration {
         ActivityConfiguration(for: RemodexDisplayIslandAttributes.self) { context in
             RemodexDisplayIslandLockScreenView(state: context.state, isStale: context.isStale)
-                .activityBackgroundTint(Color(red: 0.05, green: 0.055, blue: 0.06))
-                .activitySystemActionForegroundColor(.white)
+                .activityBackgroundTint(RemodexActivityPalette.background)
+                .activitySystemActionForegroundColor(RemodexActivityPalette.primary)
                 .widgetURL(context.state.primaryThreadURL)
         } dynamicIsland: { context in
-            DynamicIsland {
+            let state = context.state
+            let conversations = state.prioritizedConversations
+            let primary = conversations.first
+            let status = primary?.activityStatus(isStale: context.isStale) ?? .paused
+
+            return DynamicIsland {
                 DynamicIslandExpandedRegion(.leading) {
-                    RemodexDisplayIslandCountView(
-                        value: context.state.runningConversations.count,
-                        title: context.isStale ? "Paused" : "Running",
-                        tint: runningCountTint(for: context.state, isStale: context.isStale)
-                    )
-                    .padding(.leading, 8)
+                    RemodexDisplayIslandMark()
+                        .frame(width: 21, height: 21)
+                        .padding(.leading, 8)
                 }
                 DynamicIslandExpandedRegion(.trailing) {
-                    RemodexDisplayIslandCountView(
-                        value: reviewCount(for: context.state),
-                        title: "Review",
-                        tint: reviewCountTint(for: context.state)
-                    )
-                    .padding(.trailing, 8)
+                    RemodexActivityContextLabel(state: state, primary: primary, isStale: context.isStale)
+                        .padding(.trailing, 8)
                 }
                 DynamicIslandExpandedRegion(.bottom) {
-                    VStack(alignment: .leading, spacing: 6) {
-                        RemodexDisplayIslandExpandedList(state: context.state, isStale: context.isStale, style: .island)
-
-                        // When the app can no longer push updates the counts/timers
-                        // freeze; surface how old the data is instead of hiding it,
-                        // so a "Paused" island still tells the truth.
-                        if context.isStale {
-                            Label {
-                                Text(context.state.updatedAt, style: .relative)
-                            } icon: {
-                                Image(systemName: "clock")
+                    VStack(spacing: 8) {
+                        if let primary {
+                            RemodexActivityConversationLink(conversation: primary) {
+                                RemodexActivityPrimaryRow(conversation: primary, status: status)
                             }
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
+                        }
+                        ForEach(conversations.dropFirst().prefix(1)) { conversation in
+                            RemodexActivityConversationLink(conversation: conversation) {
+                                HStack(spacing: 8) {
+                                    let status = conversation.activityStatus(isStale: context.isStale)
+                                    Image(systemName: status.activityIcon)
+                                        .foregroundStyle(status.activityTint)
+                                        .accessibilityHidden(true)
+                                    Text(conversation.title)
+                                        .foregroundStyle(RemodexActivityPalette.primary)
+                                        .lineLimit(1)
+                                    Spacer(minLength: 4)
+                                    RemodexActivityStatusText(
+                                        conversation: conversation,
+                                        status: status,
+                                        compact: true
+                                    )
+                                    .foregroundStyle(RemodexActivityPalette.secondary)
+                                }
+                                .font(.caption)
+                            }
                         }
                     }
                     .padding(.horizontal, 8)
-                    .padding(.top, 2)
+                    .padding(.bottom, 2)
                 }
             } compactLeading: {
                 RemodexDisplayIslandMark()
                     .padding(.vertical, 2)
             } compactTrailing: {
-                Text(compactStatusText(for: context.state))
-                    .font(.caption2.weight(.semibold))
-                    .monospacedDigit()
+                Image(systemName: status.activityIcon)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(status.activityTint)
+                    .accessibilityLabel(Text(status.activityLabel))
             } minimal: {
                 RemodexDisplayIslandMark()
+                    .accessibilityLabel(Text(status.activityLabel))
                     .padding(.vertical, 2)
             }
-            .keylineTint(context.isStale ? .gray : .green)
-            .widgetURL(context.state.primaryThreadURL)
+            .keylineTint(status.activityTint)
+            .widgetURL(state.primaryThreadURL)
         }
     }
+}
 
-    private func runningCountTint(for state: RemodexDisplayIslandAttributes.ContentState, isStale: Bool) -> Color {
-        // Only assert live-green when there is something actually running; a stale
-        // or zero count is neutral so it doesn't read as active progress.
-        if isStale || state.runningConversations.isEmpty {
-            return .secondary
-        }
-        return .green
-    }
-
-    private func reviewCount(for state: RemodexDisplayIslandAttributes.ContentState) -> Int {
-        state.completedConversations.count + state.failedConversations.count
-    }
-
-    private func reviewCountTint(for state: RemodexDisplayIslandAttributes.ContentState) -> Color {
-        if reviewCount(for: state) == 0 {
-            return .secondary
-        }
-        return state.failedConversations.isEmpty ? .cyan : .orange
-    }
-
-    private func compactStatusText(for state: RemodexDisplayIslandAttributes.ContentState) -> String {
-        let runningCount = state.runningConversations.count
-        if runningCount > 0 {
-            return "\(runningCount)"
-        }
-        if !state.failedConversations.isEmpty {
-            return "!"
-        }
-        return "\(state.completedConversations.count)"
-    }
+private enum RemodexActivityPalette {
+    // The lock-screen card uses an opaque dark surface in both appearances.
+    // Pair it with fixed foreground colors since the widget host may use light mode.
+    static let background = Color(red: 0.10, green: 0.105, blue: 0.115)
+    static let primary = Color.white
+    static let secondary = Color.white.opacity(0.76)
 }
 
 private struct RemodexDisplayIslandLockScreenView: View {
     let state: RemodexDisplayIslandAttributes.ContentState
-    var isStale: Bool = false
+    let isStale: Bool
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack(spacing: 10) {
+        let primary = state.prioritizedConversations.first
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 7) {
                 RemodexDisplayIslandMark()
-                    .frame(width: 24, height: 24)
-
-                VStack(alignment: .leading, spacing: 1) {
-                    Text("Remodex")
-                        .font(.subheadline.weight(.semibold))
-                    Text(headerSubtitle)
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                }
-
-                Spacer(minLength: 0)
+                    .frame(width: 17, height: 17)
+                    .accessibilityHidden(true)
+                Text("Remodex")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(RemodexActivityPalette.primary)
+                Spacer(minLength: 6)
+                RemodexActivityContextLabel(state: state, primary: primary, isStale: isStale)
             }
-
-            RemodexDisplayIslandExpandedList(state: state, isStale: isStale)
+            if let primary {
+                RemodexActivityPrimaryRow(
+                    conversation: primary,
+                    status: primary.activityStatus(isStale: isStale)
+                )
+            }
         }
         .padding(.horizontal, 16)
-        .padding(.vertical, 12)
-    }
-
-    private var headerSubtitle: String {
-        let running = state.runningConversations.count
-        let completed = state.completedConversations.count
-        let failed = state.failedConversations.count
-        // Stale content can no longer vouch for live runs; describe them as paused
-        // to match the row rendering.
-        let runningLabel = isStale ? "paused" : "running"
-        if failed > 0, running > 0 {
-            return "\(running) \(runningLabel), \(failed) failed"
-        }
-        if failed > 0 {
-            return failed == 1 ? "1 conversation failed" : "\(failed) conversations failed"
-        }
-        if running > 0, completed > 0 {
-            return "\(running) \(runningLabel), \(completed) ready"
-        }
-        if running > 0 {
-            return running == 1 ? "1 conversation \(runningLabel)" : "\(running) conversations \(runningLabel)"
-        }
-        return completed == 1 ? "1 conversation ready" : "\(completed) conversations ready"
+        .padding(.vertical, 14)
     }
 }
 
-// Distinguishes the Dynamic Island expanded rows (which sit beneath the
-// "Running"/"Review" count headers) from the standalone banner rows, so the
-// island can drop the per-row status labels the headers already convey while
-// the banner keeps them.
-private enum RemodexDisplayIslandRowStyle {
-    case banner
-    case island
-}
-
-private struct RemodexDisplayIslandExpandedList: View {
-    let state: RemodexDisplayIslandAttributes.ContentState
-    var isStale: Bool = false
-    var style: RemodexDisplayIslandRowStyle = .banner
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            ForEach(displayRows) { row in
-                if let url = row.threadURL {
-                    Link(destination: url) {
-                        RemodexDisplayIslandRow(conversation: row, isStale: isStale, style: style)
-                    }
-                } else {
-                    RemodexDisplayIslandRow(conversation: row, isStale: isStale, style: style)
-                }
-            }
-        }
-    }
-
-    private var displayRows: [RemodexDisplayIslandConversation] {
-        Array((state.runningConversations + state.failedConversations + state.completedConversations).prefix(3))
-    }
-}
-
-private struct RemodexDisplayIslandRow: View {
+private struct RemodexActivityPrimaryRow: View {
     let conversation: RemodexDisplayIslandConversation
-    var isStale: Bool = false
-    var style: RemodexDisplayIslandRowStyle = .banner
+    let status: RemodexDisplayIslandConversationState
 
     var body: some View {
-        HStack(spacing: 7) {
-            Circle()
-                .fill(tint)
-                .frame(width: 7, height: 7)
+        HStack(spacing: 10) {
+            Image(systemName: status.activityIcon)
+                .font(.headline)
+                .foregroundStyle(status.activityTint)
+                .frame(width: 34, height: 34)
+                .background(status.activityTint.opacity(0.15), in: Circle())
+                .accessibilityHidden(true)
 
-            VStack(alignment: .leading, spacing: 1) {
+            VStack(alignment: .leading, spacing: 4) {
+                RemodexActivityStatusText(conversation: conversation, status: status)
+                    .foregroundStyle(RemodexActivityPalette.primary)
                 Text(conversation.title)
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.primary)
-                    .lineLimit(1)
-                Text(conversation.detail.isEmpty ? displayState : conversation.detail)
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
+                    .font(.subheadline)
+                    .foregroundStyle(RemodexActivityPalette.secondary)
+                    .lineLimit(2)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
 
-            VStack(alignment: .trailing, spacing: 1) {
-                if !hidesRedundantStatusLabel {
-                    Text(displayState)
-                        .font(.caption2.weight(.medium))
-                        .foregroundStyle(tint)
-                        .lineLimit(1)
-                }
+            Image(systemName: "chevron.right")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(RemodexActivityPalette.secondary)
+                .accessibilityHidden(true)
+        }
+        .accessibilityElement(children: .combine)
+    }
+}
 
-                if let runningStartedAt = conversation.runningStartedAt, !isStaleRunningRow {
-                    Text(runningStartedAt, style: .timer)
-                        .font(.caption2.monospacedDigit())
-                        .foregroundStyle(hidesRedundantStatusLabel ? tint : .secondary)
-                        .lineLimit(1)
-                        .multilineTextAlignment(.trailing)
+private struct RemodexActivityStatusText: View {
+    @Environment(\.redactionReasons) private var redactionReasons
+    let conversation: RemodexDisplayIslandConversation
+    let status: RemodexDisplayIslandConversationState
+    var compact = false
+
+    var body: some View {
+        if status.isRunningLike,
+           !redactionReasons.contains(.privacy),
+           let preview = conversation.preview {
+            Group {
+                switch preview.source {
+                case .reasoning: Text(verbatim: preview.text)
+                case .response: Text("AI response · \(preview.text)")
                 }
             }
-            .frame(width: 62, alignment: .trailing)
-        }
-    }
-
-    // In the Dynamic Island the leading header already reads "Running", so the
-    // per-row "Running" label is pure duplication: drop it for live running rows
-    // and let the timer (tinted with the state color) carry the status. The
-    // banner keeps the label, and non-running / stale rows keep it too since the
-    // header does not disambiguate ready vs failed.
-    private var hidesRedundantStatusLabel: Bool {
-        style == .island
-            && !isStale
-            && conversation.resolvedState == .running
-            && conversation.runningStartedAt != nil
-    }
-
-    // Without updates from the app (suspended/offline) a "Running" row is only a
-    // guess; stop the ticking timer and show a neutral state instead of faking
-    // live progress.
-    private var isStaleRunningRow: Bool {
-        isStale && conversation.resolvedState?.isRunningLike == true
-    }
-
-    private var displayState: String {
-        isStaleRunningRow ? RemodexDisplayIslandConversationState.paused.rawValue : conversation.state
-    }
-
-    private var tint: Color {
-        if isStaleRunningRow {
-            return .secondary
-        }
-        switch conversation.resolvedState {
-        case .ready:
-            return .cyan
-        case .failed:
-            return .orange
-        default:
-            return .green
+            .font(compact ? .caption : .subheadline.weight(.semibold))
+            .lineLimit(compact ? 1 : 2)
+            .privacySensitive()
+        } else {
+            Text(compact ? status.activityShortLabel : status.activityLabel)
+                .font(compact ? .caption : .headline)
+                .lineLimit(1)
         }
     }
 }
 
-private struct RemodexDisplayIslandCountView: View {
-    let value: Int
-    let title: String
-    let tint: Color
+private struct RemodexActivityContextLabel: View {
+    let state: RemodexDisplayIslandAttributes.ContentState
+    let primary: RemodexDisplayIslandConversation?
+    let isStale: Bool
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 1) {
-            Text("\(value)")
-                .font(.headline.weight(.bold))
-                .monospacedDigit()
-            Text(title)
-                .font(.caption2)
-                .foregroundStyle(tint)
+        Group {
+            if isStale {
+                Text("Updated \(state.updatedAt, style: .relative) ago")
+            } else if primary?.resolvedState?.isRunningLike == true {
+                if let startedAt = primary?.runningStartedAt {
+                    Text(startedAt, style: .timer)
+                        .monospacedDigit()
+                }
+            } else if state.visibleRunningCount > 0 {
+                Text("Other runs · \(state.visibleRunningCount)")
+            }
+        }
+        .font(.caption)
+        .foregroundStyle(RemodexActivityPalette.secondary)
+        .lineLimit(1)
+    }
+}
+
+private struct RemodexActivityConversationLink<Content: View>: View {
+    let conversation: RemodexDisplayIslandConversation
+    @ViewBuilder let content: () -> Content
+
+    var body: some View {
+        if let url = conversation.threadURL {
+            Link(destination: url, label: content)
+        } else {
+            content()
+        }
+    }
+}
+
+private extension RemodexDisplayIslandConversation {
+    func activityStatus(isStale: Bool) -> RemodexDisplayIslandConversationState {
+        guard let state = resolvedState else { return .paused }
+        return isStale && state.isRunningLike ? .paused : state
+    }
+}
+
+private extension RemodexDisplayIslandConversationState {
+    var activityLabel: LocalizedStringKey {
+        switch self {
+        case .failed: "Job failed"
+        case .ready: "Ready to view"
+        case .finishing: "Writing final response"
+        case .running: "Processing"
+        case .paused: "Waiting for an update"
+        }
+    }
+
+    var activityShortLabel: LocalizedStringKey {
+        switch self {
+        case .failed: "Failed"
+        case .ready: "Completed"
+        default: activityLabel
+        }
+    }
+
+    var activityIcon: String {
+        switch self {
+        case .failed: "exclamationmark.circle.fill"
+        case .ready: "checkmark.circle.fill"
+        case .finishing: "text.bubble"
+        case .running: "circle.dotted"
+        case .paused: "clock"
+        }
+    }
+
+    var activityTint: Color {
+        switch self {
+        case .failed: Color(red: 1, green: 0.54, blue: 0.51)
+        case .ready: Color(red: 0.43, green: 0.73, blue: 1)
+        case .running, .finishing: RemodexActivityPalette.primary
+        case .paused: RemodexActivityPalette.secondary
         }
     }
 }

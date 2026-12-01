@@ -29,14 +29,22 @@ final class LocalNetworkAuthorizationRequester: NSObject, NetServiceDelegate {
     // Uses a Bonjour browse/publish round-trip so iOS shows the local-network prompt
     // before we attempt the real LAN websocket to the relay.
     func request(timeoutNanoseconds: UInt64 = 8_000_000_000) async -> LocalNetworkAuthorizationStatus {
-        await withCheckedContinuation { continuation in
-            self.continuation = continuation
-            start()
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                guard !Task.isCancelled else {
+                    continuation.resume(returning: .unknown)
+                    return
+                }
+                self.continuation = continuation
+                start()
 
-            timeoutTask = Task { @MainActor [weak self] in
-                try? await Task.sleep(nanoseconds: timeoutNanoseconds)
-                self?.finish(.unknown)
+                timeoutTask = Task { @MainActor [weak self] in
+                    try? await Task.sleep(nanoseconds: timeoutNanoseconds)
+                    self?.finish(.unknown)
+                }
             }
+        } onCancel: {
+            Task { @MainActor [weak self] in self?.finish(.unknown) }
         }
     }
 

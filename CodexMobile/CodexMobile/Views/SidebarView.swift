@@ -88,7 +88,7 @@ struct SidebarView<ConnectionEmptyStatePanel: View, ConnectionEmptyStateFooter: 
                     onClose: onClose,
                     overflowActions: overflowMenuActions,
                     connectedComputerName: codex.trustedPairPresentation?.name,
-                    isConnected: codex.isConnected
+                    isConnected: connectionPhase == .connected
                 )
                 .modifier(SidebarHeaderBackdropModifier())
             }

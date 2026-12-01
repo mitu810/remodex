@@ -1,0 +1,10 @@
+"Job failed" = "任务出错";
+"Ready to view" = "已完成，可以查看";
+"Writing final response" = "正在生成最终回复";
+"Processing" = "正在处理";
+"AI response · %@" = "AI 回复 · %@";
+"Waiting for an update" = "状态待更新";
+"Failed" = "出错";
+"Completed" = "完成";
+"Other runs · %lld" = "另有 %lld 个运行中";
+"Updated %@ ago" = "上次更新于 %@前";

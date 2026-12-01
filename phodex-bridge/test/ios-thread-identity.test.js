@@ -4,6 +4,7 @@ const os = require("node:os");
 const path = require("node:path");
 const { execFileSync } = require("node:child_process");
 const test = require("node:test");
+const { sliceSwiftBetween } = require("./helpers/swift-slice");
 
 test("iOS chat and review sends keep their original thread when it is missing", {
   skip: process.platform !== "darwin" ? "requires the macOS Swift compiler" : false,
@@ -14,9 +15,8 @@ test("iOS chat and review sends keep their original thread when it is missing", 
   const mobile = path.resolve(__dirname, "../../CodexMobile/CodexMobile");
   const turns = fs.readFileSync(path.join(mobile, "Services/CodexService+ThreadsTurns.swift"), "utf8");
   const extracted = path.join(directory, "Turns.swift");
-  const start = turns.slice(turns.indexOf("    func startTurn("), turns.indexOf("    // Lets the New Chat handoff"));
-  const failure = turns.slice(turns.indexOf("    func handleTurnStartFailure("),
-    turns.indexOf("    // Handles successful turn/start bookkeeping"));
+  const start = sliceSwiftBetween(turns, "    func startTurn(", "    // Lets the New Chat handoff", "CodexService.startTurn");
+  const failure = sliceSwiftBetween(turns, "    func handleTurnStartFailure(", "    // Handles successful turn/start bookkeeping", "CodexService.handleTurnStartFailure");
   fs.writeFileSync(extracted, `import Foundation\nextension CodexService {\n${start}\n${failure}\n}`);
   const binary = path.join(directory, "thread-identity");
   execFileSync("xcrun", ["swiftc", "-default-isolation", "MainActor", "-parse-as-library",

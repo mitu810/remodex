@@ -7,6 +7,17 @@
 import Foundation
 
 extension CodexService {
+    static func writeOwnershipErrorMessage(_ description: String) -> String? {
+        let reason = description.lowercased()
+        if reason.contains("active writer") || reason.contains("live local writer") {
+            return String(localized: "The computer currently has this chat open for writing.")
+        }
+        if reason.contains("confirm this task's owner") {
+            return String(localized: "The bridge could not reach the device writing to this chat.")
+        }
+        return nil
+    }
+
     func usesOpenCodeRuntime(threadId: String) -> Bool {
         threadId.hasPrefix("opencode:") || thread(for: threadId)?.runtimeProvider == .opencode
     }
@@ -93,6 +104,7 @@ extension CodexService {
     func waitForRuntimeSettingsUpdate(threadId: String) async throws {
         guard isConnected, isInitialized else { throw CodexServiceError.disconnected }
         if usesOpenCodeRuntime(threadId: threadId) { return }
+        guard threadRuntimeOverride(for: threadId)?.pendingRuntimeSettings.isEmpty == false else { return }
         while supportsRuntimeSettingsSync {
             guard isConnected, isInitialized else { throw CodexServiceError.disconnected }
             startRuntimeSettingsUpdate(threadId: threadId)
@@ -120,7 +132,9 @@ extension CodexService {
             if retiredRuntimeSettingsEpochs[threadId]?.contains(settings.epoch) == true { return }
             if let previousEpoch { retiredRuntimeSettingsEpochs[threadId, default: []].insert(previousEpoch) }
         }
-        confirmedRuntimeSettings[threadId] = settings
+        if previous != settings {
+            confirmedRuntimeSettings[threadId] = settings
+        }
         // Keep unsent/in-flight edits visible. The latest owner state is retained
         // separately and applied once the queue drains.
         guard current?.pendingRuntimeSettings.isEmpty != false else { return }
@@ -159,7 +173,7 @@ extension CodexService {
                 }
             }
             while !Task.isCancelled, self.isConnected {
-                var sent: RPCObject = [:]
+                var sent = self.threadRuntimeOverride(for: threadId)?.pendingRuntimeSettings ?? [:]
                 do {
                     // Reconnect clears the runtime's loaded tasks and Desktop
                     // ownership probes. Use the existing resume path before editing.
@@ -195,7 +209,30 @@ extension CodexService {
                     if !sent.isEmpty,
                        let pending = self.threadRuntimeOverride(for: threadId)?.pendingRuntimeSettings,
                        !pending.isEmpty, pending != sent { continue }
-                    let message = "Could not apply task settings: \(error.localizedDescription)"
+                    let ownershipError = Self.writeOwnershipErrorMessage(error.localizedDescription)
+                    if ownershipError != nil, var current = self.threadRuntimeOverride(for: threadId) {
+                        // A refused write is final. Do not retry it on relaunch or
+                        // display a slider position that the owner never accepted.
+                        if sent["effort"] != nil {
+                            current.overridesReasoning = false
+                            current.reasoningEffort = nil
+                        }
+                        if sent["model"] != nil {
+                            current.overridesModel = false
+                            current.modelId = nil
+                        }
+                        if sent["serviceTier"] != nil {
+                            current.overridesServiceTier = false
+                            current.serviceTierRawValue = nil
+                        }
+                        for field in sent.keys { current.pendingRuntimeSettings.removeValue(forKey: field) }
+                        self.applyThreadRuntimeOverride(current, to: threadId)
+                        if let confirmed = self.confirmedRuntimeSettings[threadId] {
+                            self.applyConfirmedRuntimeSettings(confirmed, threadId: threadId)
+                        }
+                    }
+                    let detail = ownershipError ?? error.localizedDescription
+                    let message = String(localized: "Could not apply task settings: \(detail)")
                     self.runtimeSettingsUpdateErrors[threadId] = message
                     if self.activeThreadId == threadId { self.lastErrorMessage = message }
                     return

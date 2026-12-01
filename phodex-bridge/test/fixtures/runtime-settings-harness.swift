@@ -75,6 +75,15 @@ struct HarnessThread { var runtimeProvider: HarnessRuntimeProvider }
         fatalError("Timed out waiting for the settings queue")
     }
     @MainActor static func main() async throws {
+        let solEfforts = ["low", "medium", "high", "xhigh", "max", "ultra"]
+        let effortOptions = TurnComposerMetaMapper.reasoningDisplayOptions(from: solEfforts.reversed())
+        precondition(effortOptions.map(\.effort) == Array(solEfforts.reversed()))
+        let localizedOptions = zip(solEfforts, ["低", "中", "高", "极高", "最高", "超高"]).map {
+            TurnComposerReasoningDisplayOption(effort: $0.0, title: $0.1)
+        }
+        precondition(zip(localizedOptions, localizedOptions.dropFirst()).allSatisfy { $0.0.rank < $0.1.rank },
+                     "Slider positions must progress by effort regardless of display language")
+
         let unknown = CodexService()
         precondition(unknown.runtimeServiceTierForTurn(threadId: "unhydrated") == nil,
                      "Device Normal must not overwrite the owner's unknown speed")

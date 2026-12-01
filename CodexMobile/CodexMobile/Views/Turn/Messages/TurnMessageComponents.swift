@@ -351,8 +351,8 @@ func timelineSelectableActionText(_ text: String) -> String? {
 struct MessageRow: View, Equatable {
     @Environment(CodexService.self) private var codex
     let message: CodexMessage
-    let isRetryAvailable: Bool
-    let onRetryUserMessage: (String) -> Void
+    let canEditUserMessage: Bool
+    let onSendEditedMessage: (CodexMessage, String) async throws -> Void
     // Keeps the end-of-block accessory aligned with the active assistant turn.
     var assistantBlockAccessoryState: AssistantBlockAccessoryState? = nil
     var planSessionSource: CodexPlanSessionSource? = nil
@@ -379,7 +379,7 @@ struct MessageRow: View, Equatable {
 
     static func == (lhs: MessageRow, rhs: MessageRow) -> Bool {
         MessageRowMessageSignature(lhs.message) == MessageRowMessageSignature(rhs.message)
-            && lhs.isRetryAvailable == rhs.isRetryAvailable
+            && lhs.canEditUserMessage == rhs.canEditUserMessage
             && lhs.assistantBlockAccessoryState == rhs.assistantBlockAccessoryState
             && lhs.planSessionSource == rhs.planSessionSource
             && lhs.allowsAssistantPlanFallbackRecovery == rhs.allowsAssistantPlanFallbackRecovery
@@ -455,6 +455,19 @@ struct MessageRow: View, Equatable {
                             subagentOpenAction: subagentOpenAction,
                             onSelectText: { selectableTextSheet = $0 }
                         )
+                        let previews = message.attachments.filter {
+                            $0.hasPreviewPayload || UserAttachmentStrip.workspaceReference(for: $0, cwd: currentWorkingDirectory) != nil
+                        }
+                        if !previews.isEmpty {
+                            UserAttachmentStrip(
+                                attachments: previews,
+                                threadId: message.threadId,
+                                messageId: message.id,
+                                historyItemId: message.itemId,
+                                currentWorkingDirectory: currentWorkingDirectory,
+                                alignment: .leading
+                            )
+                        }
                         if let assistantBlockAccessoryState, hasTurnEndActions {
                             assistantTurnEndActions(accessoryState: assistantBlockAccessoryState)
                         }
@@ -518,8 +531,8 @@ struct MessageRow: View, Equatable {
             text: visibleText,
             actionText: hasUnresolvedNativeAsyncReply ? visibleText : actionText,
             isProgressiveTextWindow: isProgressiveTextWindow && !hasUnresolvedNativeAsyncReply,
-            isRetryAvailable: isRetryAvailable && message.kind != .asyncUserInputAnswer,
-            onRetryUserMessage: onRetryUserMessage,
+            canEditUserMessage: canEditUserMessage && message.kind != .asyncUserInputAnswer && !hasUnresolvedNativeAsyncReply,
+            onSendEditedMessage: onSendEditedMessage,
             currentWorkingDirectory: currentWorkingDirectory
         )
     }
@@ -708,6 +721,9 @@ struct MessageRow: View, Equatable {
                 if !assistantImageAttachments.isEmpty {
                     UserAttachmentStrip(
                         attachments: assistantImageAttachments,
+                        threadId: message.threadId,
+                        messageId: message.id,
+                        historyItemId: message.itemId,
                         currentWorkingDirectory: currentWorkingDirectory,
                         alignment: .leading
                     )

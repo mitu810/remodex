@@ -382,13 +382,10 @@ extension CodexService {
             return
         }
 
-        guard let runtimeOverride, !runtimeOverride.isEmpty else {
-            threadRuntimeOverridesByThreadID.removeValue(forKey: normalizedThreadID)
-            persistThreadRuntimeOverrides()
-            return
-        }
-
-        threadRuntimeOverridesByThreadID[normalizedThreadID] = runtimeOverride
+        let storedOverride = runtimeOverride.flatMap { $0.isEmpty ? nil : $0 }
+        // Catalog polls can replay the same owner settings for every chat.
+        guard threadRuntimeOverridesByThreadID[normalizedThreadID] != storedOverride else { return }
+        threadRuntimeOverridesByThreadID[normalizedThreadID] = storedOverride
         persistThreadRuntimeOverrides()
     }
 
@@ -476,13 +473,14 @@ extension CodexService {
 
     func selectedReasoningEffortForSelectedModel(threadId: String? = nil) -> String? {
         let selectedIdentifier = selectedModelIdentifier(threadId: threadId)
+        let threadEffort = threadId.flatMap { thread(for: $0)?.reasoningEffort }
         guard let model = selectedModelOption(threadId: threadId) else {
             if let threadOverride = threadRuntimeOverride(for: threadId),
                threadOverride.overridesReasoning,
                let reasoningEffort = threadOverride.reasoningEffort {
                 return reasoningEffort
             }
-            return RuntimeSelectionDefaults.reasoningEffort(for: selectedIdentifier)
+            return threadEffort ?? RuntimeSelectionDefaults.reasoningEffort(for: selectedIdentifier)
                 ?? selectedReasoningEffort
                 ?? RuntimeSelectionDefaults.reasoningEffort
         }
@@ -498,6 +496,7 @@ extension CodexService {
                 ?? model.supportedReasoningEfforts.first?.reasoningEffort
         }
 
+        if let threadEffort, supported.contains(threadEffort) { return threadEffort }
         if let selected = selectedReasoningEffort,
            supported.contains(selected) {
             return selected

@@ -28,6 +28,24 @@ nonisolated struct CodexAsyncUserInput: Codable, Hashable, Sendable {
         return zip(questions, answers).map { "\($0.title)\n\($1)" }.joined(separator: "\n\n")
     }
 
+    /// Desktop resolves a question by JSON.stringify([tool, original item id, question index]).
+    func wireReply(itemID: String?) throws -> String {
+        guard let itemID, !itemID.isEmpty, let answers, !questions.isEmpty,
+              answers.count == questions.count else {
+            throw CodexServiceError.invalidInput(String(localized: "Could not identify the original question. Reopen the chat and try again."))
+        }
+        let entries = try questions.enumerated().map { index, question in
+            let key = try JSONSerialization.data(
+                withJSONObject: ["request_user_input_async", itemID, index],
+                options: [.withoutEscapingSlashes]
+            )
+            return ["questionItemId": String(decoding: key, as: UTF8.self),
+                    "question": question.title, "answer": answers[index]]
+        }
+        let json = try JSONEncoder().encode(entries)
+        return "<send_user_message_question_reply>\n\(String(decoding: json, as: UTF8.self))\n</send_user_message_question_reply>"
+    }
+
     mutating func prepareForRetry() {
         // Preserve the draft so reconnect recovery does not erase the user's answer.
         status = .unanswered

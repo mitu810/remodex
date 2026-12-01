@@ -4,6 +4,7 @@ const os = require("node:os");
 const path = require("node:path");
 const { execFileSync } = require("node:child_process");
 const test = require("node:test");
+const { sliceSwiftBetween } = require("./helpers/swift-slice");
 
 test("iOS stream recovery checks terminal identity and sends a continuation at most once", {
   skip: process.platform !== "darwin" ? "requires the macOS Swift compiler" : false,
@@ -14,10 +15,10 @@ test("iOS stream recovery checks terminal identity and sends a continuation at m
   const mobile = path.resolve(__dirname, "../../CodexMobile/CodexMobile");
   const binary = path.join(directory, "stream-recovery");
   const turns = fs.readFileSync(path.join(mobile, "Services/CodexService+ThreadsTurns.swift"), "utf8");
-  const snapshot = turns.slice(turns.indexOf("    func turnStateSnapshot("), turns.indexOf("    private func knownParallelTurnIDs("));
-  const statuses = turns.slice(turns.indexOf("    func normalizedInterruptTurnStatus("), turns.indexOf("    // Retries with snake_case params for strict or legacy server parsers."));
+  const snapshot = sliceSwiftBetween(turns, "    func turnStateSnapshot(", "    private func knownParallelTurnIDs(", "CodexService.turnStateSnapshot");
+  const statuses = sliceSwiftBetween(turns, "    func normalizedInterruptTurnStatus(", "    // Retries with snake_case params for strict or legacy server parsers.", "CodexService.normalizedInterruptTurnStatus");
   const account = fs.readFileSync(path.join(mobile, "Services/CodexService+Account.swift"), "utf8");
-  const dates = account.slice(account.indexOf("    func firstDateValue("), account.indexOf("\n}\n\nprivate extension CodexGPTLoginState"));
+  const dates = sliceSwiftBetween(account, "    func firstDateValue(", "\n}\n\nprivate extension CodexGPTLoginState", "CodexService.firstDateValue");
   const extracted = path.join(directory, "TurnSnapshot.swift");
   fs.writeFileSync(extracted, `import Foundation\ntypealias IncomingParamsObject = [String: JSONValue]\nextension CodexService {\n${snapshot}\n${statuses}\n${dates}\n}`);
   execFileSync("xcrun", ["swiftc", "-default-isolation", "MainActor", "-module-cache-path",

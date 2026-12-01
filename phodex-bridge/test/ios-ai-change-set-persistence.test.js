@@ -4,6 +4,7 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const test = require("node:test");
+const { sliceSwiftBetween } = require("./helpers/swift-slice");
 
 test("iOS AI change-set ledger stays encrypted and retries interrupted migrations", {
   skip: process.platform !== "darwin" ? "requires the macOS Swift compiler and CryptoKit" : false,
@@ -55,8 +56,5 @@ ${fixture}`);
 });
 
 function extractDeclaration(source, start, end) {
-  const first = source.indexOf(start);
-  const last = source.indexOf(end, first);
-  assert.ok(first >= 0 && last > first, `missing ledger declaration: ${start}`);
-  return source.slice(first, last);
+  return sliceSwiftBetween(source, start, end, `ledger declaration ${start}`);
 }

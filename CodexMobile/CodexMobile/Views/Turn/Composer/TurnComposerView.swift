@@ -6,6 +6,7 @@
 
 import SwiftUI
 import UIKit
+import UniformTypeIdentifiers
 
 // Keeps autocomplete fan-out outside the view body so input editing remains a
 // single UI event from TurnComposerView's perspective.
@@ -26,6 +27,7 @@ struct TurnComposerInputChangeHandler {
 struct TurnComposerView: View {
     @Binding var input: String
     let isInputFocused: Binding<Bool>
+    var suggestionButton: TurnComposerSuggestionButton? = nil
 
     let accessoryState: TurnComposerAccessoryState
     let autocompleteState: TurnComposerAutocompleteState
@@ -63,19 +65,15 @@ struct TurnComposerView: View {
 
     let selectedAccessMode: CodexAccessMode
     let contextWindowUsage: ContextWindowUsage?
-    let rateLimitBuckets: [CodexRateLimitBucket]
-    let isLoadingRateLimits: Bool
-    let rateLimitsErrorMessage: String?
-    let shouldAutoRefreshUsageStatus: Bool
 
     let gitState: TurnComposerGitState
     let gitActions: TurnComposerGitActions
-    let onRefreshUsageStatus: () async -> Void
     // Re-requests model/list when the runtime picker opens without options
     // (bootstrap fetch failed or still in flight). Defaulted for previews.
     var onRefreshModelsIfNeeded: () -> Void = {}
 
     let onSelectAccessMode: (CodexAccessMode) -> Void
+    var onTapAddFile: (() -> Void)? = nil
     let onTapAddImage: () -> Void
     let onTapTakePhoto: () -> Void
     let onTapVoice: () -> Void
@@ -192,6 +190,9 @@ struct TurnComposerView: View {
         // keyboard rises and dismisses in the same motion as the morph instead
         // of waiting for a view swap.
         .animation(.snappy(duration: 0.26), value: showsCollapsedComposer)
+        .transformAnchorPreference(key: ComposerUsageAnchor.self, value: .bounds) { anchor, composer in
+            if anchor == nil { anchor = composer }
+        }
         .sheet(isPresented: $isShowingQueuedDraftsSheet) {
             QueuedDraftsSheet(
                 drafts: accessoryState.queuedDrafts,
@@ -207,8 +208,8 @@ struct TurnComposerView: View {
         // editing and drops the keyboard. The overlay is installed in this same
         // hierarchy, so the composer keeps focus and the chat behind it is what
         // gets blurred. Anchored here so the picker sits right above the keyboard.
-        .fullScreenOverlay(isPresented: showsRuntimeOverlay) {
-            runtimeSliderOverlay
+        .fullScreenOverlay(isPresented: showsRuntimeOverlay) { keyboardOverlap in
+            runtimeSliderOverlay(keyboardOverlap: keyboardOverlap)
         }
         .onChange(of: accessoryState.hasQueuedDrafts) { _, hasDrafts in
             if !hasDrafts {
@@ -218,7 +219,7 @@ struct TurnComposerView: View {
     }
 
     private var composerStack: some View {
-        VStack(spacing: 6) {
+        VStack(spacing: suggestionButton == nil ? 6 : 4) {
             // Gated here (not inside the bar) so the VStack never keeps an
             // empty child whose spacing could leave a stray gap above the
             // input. The row stays visible while the composer rests as a
@@ -247,6 +248,11 @@ struct TurnComposerView: View {
                 // Keep the accessory pills lined up with whichever width the
                 // surface below them currently has.
                 .padding(.horizontal, showsCollapsedComposer ? Self.collapsedComposerInset : 0)
+            }
+
+            if let suggestionButton {
+                suggestionButton
+                    .padding(.horizontal, showsCollapsedComposer ? Self.collapsedComposerInset : 0)
             }
 
             VStack(spacing: 0) {
@@ -278,6 +284,7 @@ struct TurnComposerView: View {
                             remainingAttachmentSlots: remainingAttachmentSlots,
                             isInteractionLocked: isComposerInteractionLocked,
                             onSetPlanModeArmed: onSetPlanModeArmed,
+                            onTapAddFile: onTapAddFile,
                             onTapAddImage: onTapAddImage,
                             onTapTakePhoto: onTapTakePhoto,
                             tapTargetSide: collapsedControlTapTarget
@@ -382,6 +389,25 @@ struct TurnComposerView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .adaptiveGlass(.regular, in: RoundedRectangle(cornerRadius: composerSurfaceCornerRadius))
             .clipShape(RoundedRectangle(cornerRadius: composerSurfaceCornerRadius))
+            .onDrop(of: [UTType.image.identifier], isTargeted: nil) { providers in
+                guard !isComposerInteractionLocked, remainingAttachmentSlots > 0 else { return false }
+                let items = providers.filter { $0.hasItemConformingToTypeIdentifier(UTType.image.identifier) }
+                    .prefix(remainingAttachmentSlots)
+                guard !items.isEmpty else { return false }
+                Task { @MainActor in
+                    var images: [Data] = []
+                    for item in items {
+                        let data: Data? = await withCheckedContinuation { continuation in
+                            item.loadDataRepresentation(forTypeIdentifier: UTType.image.identifier) { data, _ in
+                                continuation.resume(returning: data)
+                            }
+                        }
+                        if let data { images.append(data) }
+                    }
+                    if !images.isEmpty { onPasteImageData(images) }
+                }
+                return true
+            }
             // The resting capsule sits noticeably narrower than the expanded
             // composer, so the closed state reads as a floating control rather
             // than an edge-to-edge input bar.
@@ -431,12 +457,8 @@ struct TurnComposerView: View {
             voiceButtonPresentation: voiceButtonPresentation,
             selectedAccessMode: selectedAccessMode,
             contextWindowUsage: contextWindowUsage,
-            rateLimitBuckets: rateLimitBuckets,
-            isLoadingRateLimits: isLoadingRateLimits,
-            rateLimitsErrorMessage: rateLimitsErrorMessage,
-            shouldAutoRefreshUsageStatus: shouldAutoRefreshUsageStatus,
-            onRefreshUsageStatus: onRefreshUsageStatus,
             onSelectAccessMode: onSelectAccessMode,
+            onTapAddFile: onTapAddFile,
             onTapAddImage: onTapAddImage,
             onTapTakePhoto: onTapTakePhoto,
             onTapVoice: onTapVoice,
@@ -471,7 +493,7 @@ struct TurnComposerView: View {
 
     // The overlay owns its own backdrop, model menu, and all-models sheet; this
     // view only decides when it is on screen.
-    private var runtimeSliderOverlay: some View {
+    private func runtimeSliderOverlay(keyboardOverlap: CGFloat) -> some View {
         ComposerRuntimeSliderOverlay(
             runtimeState: runtimeState,
             runtimeActions: runtimeActions,
@@ -481,6 +503,7 @@ struct TurnComposerView: View {
             selectedModelID: selectedModelID,
             isLoadingModels: isLoadingModels,
             allowsModelSelection: allowsRuntimeSelection,
+            keyboardOverlap: keyboardOverlap,
             onDismiss: { showsRuntimeOverlay = false }
         )
     }
@@ -518,6 +541,30 @@ struct TurnComposerView: View {
         showsCollapsedComposer ? (collapsedRowContentHeight + 12) / 2 : 26
     }
 
+}
+
+struct TurnComposerSuggestionButton: View {
+    let text: String
+    let accept: () -> Void
+
+    var body: some View {
+        Button(action: accept) {
+            HStack(alignment: .center, spacing: 8) {
+                Image(systemName: "text.bubble")
+                    .accessibilityHidden(true)
+                Text(text)
+                    .multilineTextAlignment(.leading)
+                    .lineLimit(2)
+            }
+            .font(.subheadline)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 8)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(.thinMaterial, in: RoundedRectangle(cornerRadius: 16))
+        }
+        .buttonStyle(.plain)
+        .accessibilityHint(Text("Use this suggestion as a draft"))
+    }
 }
 
 private struct TurnComposerAutocompletePanels: View {
@@ -884,16 +931,11 @@ private struct ComposerPreviewContent: View {
             ),
             selectedAccessMode: .onRequest,
             contextWindowUsage: nil,
-            rateLimitBuckets: [],
-            isLoadingRateLimits: false,
-            rateLimitsErrorMessage: nil,
-            shouldAutoRefreshUsageStatus: false,
             gitState: TurnComposerGitState(
                 currentGitBranch: "main",
                 gitDefaultBranch: "main"
             ),
             gitActions: TurnComposerGitActions(),
-            onRefreshUsageStatus: {},
             onSelectAccessMode: { _ in },
             onTapAddImage: {},
             onTapTakePhoto: {},

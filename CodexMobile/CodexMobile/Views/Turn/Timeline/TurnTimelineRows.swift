@@ -167,7 +167,7 @@ struct TurnTimelineMessageRow: View {
     @Environment(\.inlineCommitAndPushPhase) private var inlineCommitAndPushPhase
 
     let message: CodexMessage
-    let isRetryAvailable: Bool
+    let canEditUserMessage: Bool
     let cachedBlockInfoByMessageID: [String: AssistantBlockAccessoryState]
     let planSessionSource: CodexPlanSessionSource?
     let allowsAssistantPlanFallbackRecovery: Bool
@@ -179,15 +179,15 @@ struct TurnTimelineMessageRow: View {
     let autoScrollMode: TurnScrollOwnership
     let showsGlobalRunningIndicator: Bool
     let movesCopyAndRunningToGroupFooter: Bool
-    let onRetryUserMessage: (String) -> Void
+    let onSendEditedMessage: (CodexMessage, String) async throws -> Void
     let onTapAssistantRevert: (CodexMessage) -> Void
     let onTapSubagent: (CodexSubagentThreadPresentation) -> Void
 
     var body: some View {
         MessageRow(
             message: message,
-            isRetryAvailable: isRetryAvailable,
-            onRetryUserMessage: onRetryUserMessage,
+            canEditUserMessage: canEditUserMessage,
+            onSendEditedMessage: onSendEditedMessage,
             assistantBlockAccessoryState: assistantBlockAccessoryState,
             planSessionSource: planSessionSource,
             allowsAssistantPlanFallbackRecovery: allowsAssistantPlanFallbackRecovery,
@@ -219,7 +219,7 @@ struct TurnTimelineMessageRow: View {
 
 private struct TurnTimelineToolBurstView: View {
     let group: TurnTimelineToolBurstGroup
-    let isRetryAvailable: Bool
+    let canEditUserMessage: Bool
     let cachedBlockInfoByMessageID: [String: AssistantBlockAccessoryState]
     let planSessionSource: CodexPlanSessionSource?
     let allowsAssistantPlanFallbackRecovery: Bool
@@ -230,7 +230,7 @@ private struct TurnTimelineToolBurstView: View {
     let newestStreamingMessageID: String?
     let autoScrollMode: TurnScrollOwnership
     let showsGlobalRunningIndicator: Bool
-    let onRetryUserMessage: (String) -> Void
+    let onSendEditedMessage: (CodexMessage, String) async throws -> Void
     let onTapAssistantRevert: (CodexMessage) -> Void
     let onTapSubagent: (CodexSubagentThreadPresentation) -> Void
 
@@ -295,7 +295,7 @@ private struct TurnTimelineToolBurstView: View {
     private func toolMessageRow(_ message: CodexMessage) -> some View {
         TurnTimelineMessageRow(
             message: message,
-            isRetryAvailable: isRetryAvailable,
+            canEditUserMessage: canEditUserMessage,
             cachedBlockInfoByMessageID: cachedBlockInfoByMessageID,
             planSessionSource: planSessionSource,
             allowsAssistantPlanFallbackRecovery: allowsAssistantPlanFallbackRecovery,
@@ -307,7 +307,7 @@ private struct TurnTimelineToolBurstView: View {
             autoScrollMode: autoScrollMode,
             showsGlobalRunningIndicator: showsGlobalRunningIndicator,
             movesCopyAndRunningToGroupFooter: message.id == group.latestMessage?.id,
-            onRetryUserMessage: onRetryUserMessage,
+            onSendEditedMessage: onSendEditedMessage,
             onTapAssistantRevert: onTapAssistantRevert,
             onTapSubagent: onTapSubagent
         )
@@ -316,7 +316,7 @@ private struct TurnTimelineToolBurstView: View {
 
 private struct TurnTimelinePreviousMessagesView: View {
     let group: TurnTimelinePreviousMessagesGroup
-    let isRetryAvailable: Bool
+    let canEditUserMessage: Bool
     let cachedBlockInfoByMessageID: [String: AssistantBlockAccessoryState]
     let planSessionSource: CodexPlanSessionSource?
     let allowsAssistantPlanFallbackRecovery: Bool
@@ -327,7 +327,7 @@ private struct TurnTimelinePreviousMessagesView: View {
     let newestStreamingMessageID: String?
     let autoScrollMode: TurnScrollOwnership
     let showsGlobalRunningIndicator: Bool
-    let onRetryUserMessage: (String) -> Void
+    let onSendEditedMessage: (CodexMessage, String) async throws -> Void
     let onTapAssistantRevert: (CodexMessage) -> Void
     let onTapSubagent: (CodexSubagentThreadPresentation) -> Void
 
@@ -369,7 +369,7 @@ private struct TurnTimelinePreviousMessagesView: View {
                 ForEach(group.messages) { message in
                     TurnTimelineMessageRow(
                         message: message,
-                        isRetryAvailable: isRetryAvailable,
+                        canEditUserMessage: canEditUserMessage,
                         cachedBlockInfoByMessageID: cachedBlockInfoByMessageID,
                         planSessionSource: planSessionSource,
                         allowsAssistantPlanFallbackRecovery: allowsAssistantPlanFallbackRecovery,
@@ -381,7 +381,7 @@ private struct TurnTimelinePreviousMessagesView: View {
                         autoScrollMode: autoScrollMode,
                         showsGlobalRunningIndicator: showsGlobalRunningIndicator,
                         movesCopyAndRunningToGroupFooter: false,
-                        onRetryUserMessage: onRetryUserMessage,
+                        onSendEditedMessage: onSendEditedMessage,
                         onTapAssistantRevert: onTapAssistantRevert,
                         onTapSubagent: onTapSubagent
                     )
@@ -407,7 +407,7 @@ struct TurnTimelineRowsSection: View {
     let earlierMessagesErrorMessage: String?
     let renderItems: [TurnTimelineRenderItem]
     let showsGlobalRunningIndicator: Bool
-    let isRetryAvailable: Bool
+    let canEditUserMessage: Bool
     let cachedBlockInfoByMessageID: [String: AssistantBlockAccessoryState]
     let planSessionSource: CodexPlanSessionSource?
     let allowsAssistantPlanFallbackRecovery: Bool
@@ -417,15 +417,13 @@ struct TurnTimelineRowsSection: View {
     let planMatchingFingerprint: Int
     let newestStreamingMessageID: String?
     let autoScrollMode: TurnScrollOwnership
-    let historyAnchorItemID: String?
-    let onHistoryAnchorOriginChanged: (TurnTimelineNativeScrollController.HistoryAnchorOrigin) -> Void
-    let onRetryUserMessage: (String) -> Void
+    let nativeScrollController: TurnTimelineNativeScrollController
+    let onSendEditedMessage: (CodexMessage, String) async throws -> Void
     let onTapAssistantRevert: (CodexMessage) -> Void
     let onTapSubagent: (CodexSubagentThreadPresentation) -> Void
     let onLoadEarlierMessages: () -> Void
     let pendingStreamingAssistantPlaceholderID: String?
 
-    private static let historyContentCoordinateSpace = "turn-timeline-history-content"
     private static let runningIndicatorRowID = "turn-timeline-running-indicator-row"
 
     var body: some View {
@@ -462,17 +460,12 @@ struct TurnTimelineRowsSection: View {
             ForEach(renderItems) { item in
                 timelineRow(item)
                     .background {
-                        if item.id == historyAnchorItemID {
-                            Color.clear
-                                .onGeometryChange(for: TurnTimelineNativeScrollController.HistoryAnchorOrigin.self) { geometry in
-                                    TurnTimelineNativeScrollController.HistoryAnchorOrigin(
-                                        itemID: item.id,
-                                        y: geometry.frame(in: .named(Self.historyContentCoordinateSpace)).minY
-                                    )
-                                } action: { origin in
-                                    onHistoryAnchorOriginChanged(origin)
-                                }
-                        }
+                        TurnTimelineHistoryMarker(
+                            itemID: item.id,
+                            priority: historyMarkerPriority(for: item),
+                            controller: nativeScrollController
+                        )
+                        .accessibilityHidden(true)
                     }
             }
 
@@ -488,8 +481,12 @@ struct TurnTimelineRowsSection: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         // One selection scope for the whole timeline: starting a selection in any
         // markdown row clears the active selection in every other row.
-        .coordinateSpace(name: Self.historyContentCoordinateSpace)
         .remodex.textSelectionScope()
+    }
+
+    private func historyMarkerPriority(for item: TurnTimelineRenderItem) -> Int {
+        guard case .message(let message) = item else { return 2 }
+        return message.role == .user ? 0 : 1
     }
 
     @ViewBuilder
@@ -498,7 +495,7 @@ struct TurnTimelineRowsSection: View {
         case .message(let message):
             TurnTimelineMessageRow(
                 message: message,
-                isRetryAvailable: isRetryAvailable,
+                canEditUserMessage: canEditUserMessage,
                 cachedBlockInfoByMessageID: cachedBlockInfoByMessageID,
                 planSessionSource: planSessionSource,
                 allowsAssistantPlanFallbackRecovery: allowsAssistantPlanFallbackRecovery,
@@ -510,14 +507,14 @@ struct TurnTimelineRowsSection: View {
                 autoScrollMode: autoScrollMode,
                 showsGlobalRunningIndicator: shouldUseGlobalRunningIndicator,
                 movesCopyAndRunningToGroupFooter: false,
-                onRetryUserMessage: onRetryUserMessage,
+                onSendEditedMessage: onSendEditedMessage,
                 onTapAssistantRevert: onTapAssistantRevert,
                 onTapSubagent: onTapSubagent
             )
         case .toolBurst(let group):
             TurnTimelineToolBurstView(
                 group: group,
-                isRetryAvailable: isRetryAvailable,
+                canEditUserMessage: canEditUserMessage,
                 cachedBlockInfoByMessageID: cachedBlockInfoByMessageID,
                 planSessionSource: planSessionSource,
                 allowsAssistantPlanFallbackRecovery: allowsAssistantPlanFallbackRecovery,
@@ -528,14 +525,14 @@ struct TurnTimelineRowsSection: View {
                 newestStreamingMessageID: newestStreamingMessageID,
                 autoScrollMode: autoScrollMode,
                 showsGlobalRunningIndicator: shouldUseGlobalRunningIndicator,
-                onRetryUserMessage: onRetryUserMessage,
+                onSendEditedMessage: onSendEditedMessage,
                 onTapAssistantRevert: onTapAssistantRevert,
                 onTapSubagent: onTapSubagent
             )
         case .commandGroup(let group):
             TurnTimelineCommandGroupView(
                 group: group,
-                isRetryAvailable: isRetryAvailable,
+                canEditUserMessage: canEditUserMessage,
                 cachedBlockInfoByMessageID: cachedBlockInfoByMessageID,
                 planSessionSource: planSessionSource,
                 allowsAssistantPlanFallbackRecovery: allowsAssistantPlanFallbackRecovery,
@@ -546,14 +543,14 @@ struct TurnTimelineRowsSection: View {
                 newestStreamingMessageID: newestStreamingMessageID,
                 autoScrollMode: autoScrollMode,
                 showsGlobalRunningIndicator: shouldUseGlobalRunningIndicator,
-                onRetryUserMessage: onRetryUserMessage,
+                onSendEditedMessage: onSendEditedMessage,
                 onTapAssistantRevert: onTapAssistantRevert,
                 onTapSubagent: onTapSubagent
             )
         case .previousMessages(let group):
             TurnTimelinePreviousMessagesView(
                 group: group,
-                isRetryAvailable: isRetryAvailable,
+                canEditUserMessage: canEditUserMessage,
                 cachedBlockInfoByMessageID: cachedBlockInfoByMessageID,
                 planSessionSource: planSessionSource,
                 allowsAssistantPlanFallbackRecovery: allowsAssistantPlanFallbackRecovery,
@@ -564,7 +561,7 @@ struct TurnTimelineRowsSection: View {
                 newestStreamingMessageID: newestStreamingMessageID,
                 autoScrollMode: autoScrollMode,
                 showsGlobalRunningIndicator: shouldUseGlobalRunningIndicator,
-                onRetryUserMessage: onRetryUserMessage,
+                onSendEditedMessage: onSendEditedMessage,
                 onTapAssistantRevert: onTapAssistantRevert,
                 onTapSubagent: onTapSubagent
             )

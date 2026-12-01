@@ -56,7 +56,10 @@ enum MarkdownTextFormatter {
                 regex: TurnMessageRegexCache.heading,
                 template: "**$1**"
             )
-            return linkifyInlineFileReferences(in: headingNormalized, profile: profile)
+            let rendered = profile == .assistantProse
+                ? AssistantVisualizationLink.replacingDirectives(in: headingNormalized, label: String(localized: "View visualization"))
+                : headingNormalized
+            return linkifyInlineFileReferences(in: rendered, profile: profile)
         }
 
         return transformed.joined(separator: "\n")

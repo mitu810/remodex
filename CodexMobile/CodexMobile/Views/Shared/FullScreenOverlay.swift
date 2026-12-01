@@ -19,10 +19,8 @@
 // * The window sits just above the app's windows and below the system keyboard
 //   window, so a `.ultraThinMaterial` in the content blurs the live app while
 //   the keyboard stays visible on top.
-// * Content lays out against the full screen (a ZStack centers by default), so
-//   the overlay reads the same wherever it was launched from. The keyboard
-//   safe-area region is ignored to keep that placement stable whether or not
-//   the keyboard is up.
+// * The original window tracks the docked keyboard. The content receives the
+//   overlap so it can keep controls clear of it while retaining its full bounds.
 // * The content runs in its own `UIHostingController`, so it inherits UIKit
 //   traits (color scheme, Dynamic Type) but NOT the SwiftUI environment of the
 //   anchoring view. Pass anything else it needs in explicitly.
@@ -37,15 +35,11 @@ extension View {
     // Shows `content` over the whole screen while this view keeps its keyboard.
     func fullScreenOverlay<OverlayContent: View>(
         isPresented: Bool,
-        @ViewBuilder content: @escaping () -> OverlayContent
+        @ViewBuilder content: @escaping (CGFloat) -> OverlayContent
     ) -> some View {
         background(
-            FullScreenOverlayAnchor(isPresented: isPresented) {
-                // Keep the overlay's placement identical with and without the
-                // keyboard: no SwiftUI keyboard avoidance inside the window.
-                content().ignoresSafeArea(.keyboard)
-            }
-            .allowsHitTesting(false)
+            FullScreenOverlayAnchor(isPresented: isPresented, content: content)
+                .allowsHitTesting(false)
         )
     }
 }
@@ -54,7 +48,7 @@ extension View {
 
 private struct FullScreenOverlayAnchor<OverlayContent: View>: UIViewControllerRepresentable {
     let isPresented: Bool
-    let content: () -> OverlayContent
+    let content: (CGFloat) -> OverlayContent
 
     func makeUIViewController(context: Context) -> FullScreenOverlayAnchorController<OverlayContent> {
         FullScreenOverlayAnchorController()
@@ -64,7 +58,7 @@ private struct FullScreenOverlayAnchor<OverlayContent: View>: UIViewControllerRe
         _ controller: FullScreenOverlayAnchorController<OverlayContent>,
         context: Context
     ) {
-        controller.update(isPresented: isPresented, content: content())
+        controller.update(isPresented: isPresented, content: content)
     }
 
     // The anchoring view can go away without the flag flipping (the thread it
@@ -81,8 +75,9 @@ private struct FullScreenOverlayAnchor<OverlayContent: View>: UIViewControllerRe
 
 final class FullScreenOverlayAnchorController<OverlayContent: View>: UIViewController {
     private var overlayWindow: UIWindow?
-    private var host: FullScreenOverlayHostController<OverlayContent>?
-    private var latestContent: OverlayContent?
+    private var host: FullScreenOverlayHostController<FullScreenOverlayRoot<OverlayContent>>?
+    private var keyboardFrame: CGRect?
+    private var latestContent: ((CGFloat) -> OverlayContent)?
     private var wantsOverlay = false
 
     override func loadView() {
@@ -94,18 +89,26 @@ final class FullScreenOverlayAnchorController<OverlayContent: View>: UIViewContr
         view = container
     }
 
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(keyboardFrameDidChange(_:)),
+            name: UIResponder.keyboardWillChangeFrameNotification, object: nil
+        )
+    }
+
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
         // Covers the case where the flag flipped before this view had a scene.
         syncOverlay()
     }
 
-    func update(isPresented: Bool, content: OverlayContent) {
+    func update(isPresented: Bool, content: @escaping (CGFloat) -> OverlayContent) {
         wantsOverlay = isPresented
         latestContent = content
         // Keep a live overlay in sync with the anchoring view's state (the model
         // and effort labels change while the slider is being dragged).
-        host?.rootView = content
+        updateHostedContent()
         syncOverlay()
     }
 
@@ -130,10 +133,12 @@ final class FullScreenOverlayAnchorController<OverlayContent: View>: UIViewContr
     }
 
     private func installOverlayIfNeeded() {
-        guard overlayWindow == nil, let latestContent,
-              let windowScene = view.window?.windowScene else { return }
+        guard overlayWindow == nil, let latestContent, let sourceWindow = view.window,
+              let windowScene = sourceWindow.windowScene else { return }
 
-        let host = FullScreenOverlayHostController(rootView: latestContent)
+        let host = FullScreenOverlayHostController(
+            rootView: FullScreenOverlayRoot(content: latestContent(keyboardOverlap(in: sourceWindow)))
+        )
         let window = UIWindow(windowScene: windowScene)
         window.rootViewController = host
         window.backgroundColor = .clear
@@ -143,10 +148,39 @@ final class FullScreenOverlayAnchorController<OverlayContent: View>: UIViewContr
         // status (and the first responder with it) never moves.
         window.windowLevel = .normal + 1
         window.frame = windowScene.coordinateSpace.bounds
-        window.isHidden = false
-
         self.host = host
         overlayWindow = window
+        window.isHidden = false
+    }
+
+    @objc private func keyboardFrameDidChange(_ notification: Notification) {
+        if let keyboardScreen = notification.object as? UIScreen,
+           let windowScreen = view.window?.windowScene?.screen,
+           keyboardScreen !== windowScreen { return }
+        keyboardFrame = (notification.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? NSValue)?.cgRectValue
+        updateHostedContent()
+    }
+
+    private func updateHostedContent() {
+        guard let host, let latestContent, let sourceWindow = view.window else { return }
+        host.rootView = FullScreenOverlayRoot(content: latestContent(keyboardOverlap(in: sourceWindow)))
+    }
+
+    private func keyboardOverlap(in window: UIWindow) -> CGFloat {
+        guard let keyboardFrame, let screen = window.windowScene?.screen else { return 0 }
+        let safeArea = window.safeAreaLayoutGuide.layoutFrame
+        let intersection = window.convert(keyboardFrame, from: screen.coordinateSpace).intersection(safeArea)
+        // The undocked iPad keyboard does not shrink the usable bottom edge.
+        guard !intersection.isEmpty, intersection.maxY >= safeArea.maxY else { return 0 }
+        return intersection.height
+    }
+}
+
+private struct FullScreenOverlayRoot<Content: View>: View {
+    let content: Content
+
+    var body: some View {
+        content.ignoresSafeArea(.keyboard)
     }
 }
 

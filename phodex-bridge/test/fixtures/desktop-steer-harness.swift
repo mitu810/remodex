@@ -14,6 +14,7 @@ enum QueuePauseState { case paused(errorMessage: String) }
 enum DeliveryState { case failed }
 
 @MainActor final class TurnViewModel {
+    var isSending = false
     var steeringDraftID: String?
     var isAwaitingAssistantResponse = false
     var paused = false
@@ -22,6 +23,7 @@ enum DeliveryState { case failed }
     func isThreadBusy(codex: CodexService, threadID: String) -> Bool { codex.isBusy }
     func queuedDrafts(codex: CodexService, threadID: String) -> [QueuedTurnDraft] { drafts }
     func removeQueuedDraft(id: String, codex: CodexService, threadID: String) { drafts.removeAll { $0.id == id } }
+    func validateUploadDevice(_ files: [String], codex: CodexService) throws {}
     func confirmedFileMentionPaths(from paths: [String]) -> [String] { paths }
     func refreshBusyStateIfNeeded(codex: CodexService, threadID: String, wasBusy: Bool) async -> Bool { codex.initiallyBusy }
     func resolveSteerExpectedTurnID(codex: CodexService, threadID: String) async throws -> String? { "old-turn" }
