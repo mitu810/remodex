@@ -3,7 +3,7 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
-const { prepareSharedAccountSwitch } = require("../src/shared-codex-account");
+const { prepareSharedAccountSwitch, requireIdleThreads } = require("../src/shared-codex-account");
 
 function fixture(t) {
   const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "remodex-daemon-account-")));
@@ -61,10 +61,35 @@ test("rejects remote endpoints, another home or another daemon before writing", 
 test("a desktop-only active turn on the second page prevents any change", async t => {
   const {options, calls, file, previous} = fixture(t);
   const rpc = options.rpc;
-  options.rpc = (method, params) => params.threadId === "last" ? {thread:{status:{type:"active"}}} : rpc(method, params);
+  options.rpc = (method, params) => {
+    if (method === "thread/read" && params.threadId === "last") return {thread:{status:{type:"active"}}};
+    if (method === "thread/turns/list") return {data:[{status:"inProgress"}]};
+    return rpc(method, params);
+  };
   await assert.rejects(prepareSharedAccountSwitch(options), {errorCode:"account_runtime_busy"});
   assert.ok(!calls.includes("stop"));
   assert.equal(fs.readFileSync(file, "utf8"), previous);
+});
+
+test("a stale active thread with a completed latest turn does not block account switching", async () => {
+  const calls = [];
+  await requireIdleThreads(async method => {
+    calls.push(method);
+    if (method === "thread/loaded/list") return {data:["stale"]};
+    if (method === "thread/read") return {thread:{status:{type:"active",activeFlags:[]}}};
+    if (method === "thread/turns/list") return {data:[{status:"completed"}]};
+  });
+  assert.deepEqual(calls, ["thread/loaded/list", "thread/read", "thread/turns/list"]);
+});
+
+test("an active thread without a verifiably finished latest turn still blocks switching", async () => {
+  for (const recent of [{data:[{status:"inProgress"}]}, {data:[]}]) {
+    await assert.rejects(requireIdleThreads(async method => {
+      if (method === "thread/loaded/list") return {data:["active"]};
+      if (method === "thread/read") return {thread:{status:{type:"active",activeFlags:[]}}};
+      if (method === "thread/turns/list") return recent;
+    }), {errorCode:"account_runtime_busy"});
+  }
 });
 
 test("failed startup restores the previous credential and starts the daemon with it", async t => {

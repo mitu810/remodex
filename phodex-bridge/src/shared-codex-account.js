@@ -48,13 +48,25 @@ function daemonCommands(home, appPath) {
 
 async function requireIdleThreads(rpc) {
   const busy = () => accountError("account_runtime_busy", "Finish active Codex runs and sign-ins before applying a credential.");
+  const terminalTurnStatuses = new Set(["completed", "failed", "interrupted"]);
   const seen = new Set();
   let cursor = null;
   do {
     const page = await rpc("thread/loaded/list", { cursor, limit: 16 });
     if (!Array.isArray(page?.data)) throw busy();
     const rows = await Promise.all(page.data.map(threadId => rpc("thread/read", { threadId, includeTurns: false })));
-    if (rows.some(row => !["idle", "notLoaded", "systemError"].includes(row?.thread?.status?.type))) throw busy();
+    for (let index = 0; index < rows.length; index += 1) {
+      const status = rows[index]?.thread?.status;
+      if (["idle", "notLoaded", "systemError"].includes(status?.type)) continue;
+      if (status?.type !== "active" || status.activeFlags?.length) throw busy();
+
+      // A previously interrupted turn can remain marked inProgress in the
+      // daemon after later turns have completed. The latest turn determines
+      // whether this loaded thread can still be executing work.
+      const recent = await rpc("thread/turns/list", { threadId: page.data[index], limit: 1 });
+      if (!Array.isArray(recent?.data) || recent.data.length !== 1
+        || !terminalTurnStatuses.has(recent.data[0]?.status)) throw busy();
+    }
     cursor = page.nextCursor;
     if (cursor && (typeof cursor !== "string" || seen.has(cursor))) throw busy();
     seen.add(cursor);

@@ -2071,9 +2071,11 @@ function startBridgeSession({
         throw accountError("account_file_storage_required", "Set Codex credential storage to file on this device before replacing its credential.");
       }
       if (pendingAuthLogin.requestId || pendingAuthLogin.loginId
-        || activityStore.snapshot().entries.some((entry) => entry.runtime === "active")) {
+        || activityStore.snapshot().entries.some((entry) => entry.runtime === "active"
+          && entry.source === DESKTOP_IPC_SOURCE && entry.freshness !== "stale")) {
         throw accountError("account_runtime_busy", "Finish active Codex runs and sign-ins before applying a credential.");
       }
+      await requireIdleThreads(sendCodexRequest);
       if (localDaemon) {
         if (readInstalledCredential(home) === params.credential
           && await readActiveCredentialFingerprint() === credentialFingerprint(params.credential)) {
