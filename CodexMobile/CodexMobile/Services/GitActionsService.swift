@@ -100,6 +100,8 @@ struct GitManagedWorktree: Identifiable, Sendable {
 
 @MainActor
 final class GitActionsService {
+    static let isEnabled = false
+
     private let codex: CodexService
     private let workingDirectory: String?
 
@@ -332,6 +334,13 @@ final class GitActionsService {
     // MARK: - Private
 
     private func request(method: String, params: [String: JSONValue] = [:]) async throws -> [String: JSONValue] {
+        guard Self.isEnabled else {
+            throw GitActionsError.bridgeError(
+                code: "git_disabled",
+                message: "Git integration is disabled."
+            )
+        }
+
         guard let workingDirectory else {
             throw GitActionsError.bridgeError(
                 code: "missing_working_directory",

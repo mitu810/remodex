@@ -16,7 +16,8 @@ final class SidebarActivityDiffStore {
     @ObservationIgnored private var generation = 0
 
     func refresh(path: String?, codex: CodexService, revision: Int = 0, force: Bool = false, maxAge: TimeInterval = 30) async {
-        guard !Task.isCancelled, codex.isConnected, codex.isInitialized,
+        guard GitActionsService.isEnabled,
+              !Task.isCancelled, codex.isConnected, codex.isInitialized,
               let path, !path.isEmpty else { return }
         let requestGeneration = generation
         if let pending = requestsByPath[path] {

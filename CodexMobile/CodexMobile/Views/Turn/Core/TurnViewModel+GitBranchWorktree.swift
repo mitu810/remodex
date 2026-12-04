@@ -159,7 +159,7 @@ private struct PendingGitBranchOperationState {
 
 extension TurnViewModel {
     func refreshGitBranchTargets(codex: CodexService, workingDirectory: String?, threadID: String) {
-        guard !isLoadingGitBranchTargets else { return }
+        guard GitActionsService.isEnabled, !isLoadingGitBranchTargets else { return }
         isLoadingGitBranchTargets = true
 
         Task { @MainActor [weak self] in
@@ -269,6 +269,7 @@ extension TurnViewModel {
 
     // Debounces repo status refreshes so live file-change streams can update the topbar safely.
     func scheduleGitStatusRefresh(codex: CodexService, workingDirectory: String?, threadID: String) {
+        guard GitActionsService.isEnabled else { return }
         gitStatusRefreshTask?.cancel()
         gitStatusRefreshTask = Task { @MainActor [weak self] in
             guard let self else { return }

@@ -1097,11 +1097,25 @@ function startBridgeSession({
     })) {
       return;
     }
-    if (handleGitRequest(rawMessage, sendApplicationResponse, {
-      codexAppPath: config.codexAppPath,
-      sendCodexRequest,
-      listOpenCodeSessions: () => openCodeRuntime.listAllSessions(),
-    })) {
+    if (process.env.REMODEX_ENABLE_GIT === "1") {
+      if (handleGitRequest(rawMessage, sendApplicationResponse, {
+        codexAppPath: config.codexAppPath,
+        sendCodexRequest,
+        listOpenCodeSessions: () => openCodeRuntime.listAllSessions(),
+      })) {
+        return;
+      }
+    } else if (typeof parsedMessage?.method === "string" && parsedMessage.method.startsWith("git/")) {
+      if (parsedMessage.id != null) {
+        sendApplicationResponse(JSON.stringify({
+          id: parsedMessage.id,
+          error: {
+            code: -32601,
+            message: "Git integration is disabled.",
+            data: { errorCode: "git_disabled" },
+          },
+        }));
+      }
       return;
     }
     desktopRefresher.handleInbound(rawMessage, parsedMessage);

@@ -118,6 +118,7 @@ extension CodexService {
     // Starts pre-turn checkpointing early; sendTurnStart awaits it before the runtime can mutate files.
     @discardableResult
     func scheduleMessageStartWorkspaceCheckpointIfPossible(threadId: String, messageId: String) -> Task<Void, Never>? {
+        guard GitActionsService.isEnabled else { return nil }
         guard normalizedCheckpointIdentifier(messageId) != nil else { return nil }
         return Task { @MainActor [weak self] in
             await self?.captureMessageStartWorkspaceCheckpointIfPossible(
@@ -135,6 +136,7 @@ extension CodexService {
         turnId: String,
         after messageStartCheckpointTask: Task<Void, Never>? = nil
     ) -> Task<Void, Never>? {
+        guard GitActionsService.isEnabled else { return nil }
         guard normalizedCheckpointIdentifier(messageId) != nil,
               let normalizedTurnId = normalizedCheckpointIdentifier(turnId) else { return nil }
         let task = Task { @MainActor [weak self] in

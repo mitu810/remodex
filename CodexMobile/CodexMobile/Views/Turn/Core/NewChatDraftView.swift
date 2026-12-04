@@ -356,7 +356,7 @@ struct NewChatDraftView: View {
     // The Git rows appear only once a folder with an initialized repo is bound;
     // rootless Quick Chat shows just the folder row so it can become project-backed.
     private var showsGitContextRows: Bool {
-        hasSelectedProject && viewModel.isGitRepositoryInitialized
+        GitActionsService.isEnabled && hasSelectedProject && viewModel.isGitRepositoryInitialized
     }
 
     private var draftContextRows: some View {

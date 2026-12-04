@@ -1156,7 +1156,8 @@ struct TurnView: View {
         for resolvedThread: CodexThread,
         gitWorkingDirectory: String?
     ) -> Bool {
-        CodexThread.gitControlsVisible(
+        guard GitActionsService.isEnabled else { return false }
+        return CodexThread.gitControlsVisible(
             for: resolvedThread,
             workingDirectory: gitWorkingDirectory,
             isConnected: codex.isConnected
