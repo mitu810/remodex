@@ -52,6 +52,7 @@ const {
   composeSanitizedAuthStatusFromSettledResults,
 } = require("./account-status");
 const { createBridgePackageVersionStatusReader } = require("./package-version-status");
+const { bridgeLog, redactRelayUrl } = require("./bridge-log");
 const { readLocalRelayUpdateService, scheduleInstalledBridgeUpdate } = require("./bridge-release");
 const { createPushNotificationServiceClient } = require("./push-notification-service-client");
 const { createPushNotificationTracker } = require("./push-notification-tracker");
@@ -779,7 +780,7 @@ function startBridgeSession({
       pid: process.pid,
       lastError: "",
     });
-    console.log(`[remodex] ${status}`);
+    bridgeLog("log", status);
   }
 
   // Retries the relay socket while preserving the active Codex process and session id.
@@ -789,6 +790,7 @@ function startBridgeSession({
     }
 
     if (closeCode === 4000 || closeCode === 4001) {
+      bridgeLog("warn", `relay closed with terminal code=${closeCode}; stopping bridge`);
       logConnectionStatus("disconnected");
       requestExit();
       return;
@@ -802,6 +804,10 @@ function startBridgeSession({
     const baseDelayMs = Math.min(1_000 * reconnectAttempt, 5_000);
     const jitterMs = Math.floor(Math.random() * Math.min(baseDelayMs, 2_000));
     const delayMs = baseDelayMs + jitterMs;
+    bridgeLog(
+      "log",
+      `scheduling relay reconnect in ${delayMs}ms (attempt=${reconnectAttempt}, closeCode=${closeCode ?? "none"})`
+    );
     logConnectionStatus("connecting");
     reconnectTimer = setTimeout(() => {
       reconnectTimer = null;
@@ -820,6 +826,10 @@ function startBridgeSession({
         pairingCode: createShortPairingCode({ length: SHORT_PAIRING_CODE_LENGTH }),
       };
     }
+    bridgeLog(
+      "log",
+      `connecting to relay ${redactRelayUrl(relaySessionUrl)} (attempt=${reconnectAttempt})`
+    );
     logConnectionStatus("connecting");
     const nextSocket = new WebSocket(relaySessionUrl, {
       perMessageDeflate: {
@@ -843,6 +853,13 @@ function startBridgeSession({
       }
     });
 
+    nextSocket.on("unexpected-response", (_request, response) => {
+      bridgeLog(
+        "warn",
+        `relay upgrade unexpected HTTP response status=${response?.statusCode || "unknown"} ${response?.statusMessage || ""}`.trim()
+      );
+    });
+
     nextSocket.on("open", () => {
       if (isShuttingDown || socket !== nextSocket) return;
       if (!relayVersion) {
@@ -861,6 +878,7 @@ function startBridgeSession({
         onPairingSession?.(pairingSession);
         if (printPairingQr) printQR(pairingSession);
       }
+      bridgeLog("log", `relay socket open (relayVersion=${relayVersion || "unknown"})`);
       logConnectionStatus("connected");
     });
 
@@ -890,7 +908,16 @@ function startBridgeSession({
       markRelayActivity();
     });
 
-    nextSocket.on("close", (code) => {
+    nextSocket.on("close", (code, reasonBuffer) => {
+      const reason = Buffer.isBuffer(reasonBuffer)
+        ? reasonBuffer.toString("utf8").trim()
+        : typeof reasonBuffer === "string"
+          ? reasonBuffer.trim()
+          : "";
+      bridgeLog(
+        "warn",
+        `relay socket closed code=${code}${reason ? ` reason=${reason}` : ""}`
+      );
       if (socket === nextSocket) {
         clearRelayWatchdog();
       }
@@ -904,7 +931,9 @@ function startBridgeSession({
       scheduleRelayReconnect(code);
     });
 
-    nextSocket.on("error", () => {
+    nextSocket.on("error", (error) => {
+      const codePart = error?.code ? ` code=${error.code}` : "";
+      bridgeLog("error", `relay socket error${codePart}: ${error?.message || "unknown error"}`);
       if (socket === nextSocket) {
         clearRelayWatchdog();
       }

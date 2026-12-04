@@ -21,6 +21,18 @@ function restoreServiceEnvironment(stateDir, processImpl) {
   return true;
 }
 
+const MAX_SERVICE_LOG_BYTES = 5 * 1024 * 1024;
+
+function rotateServiceLogIfNeeded(logPath, fsImpl = fs) {
+  try {
+    if (fsImpl.existsSync(logPath) && fsImpl.statSync(logPath).size >= MAX_SERVICE_LOG_BYTES) {
+      fsImpl.renameSync(logPath, `${logPath}.1`);
+    }
+  } catch {
+    // Best-effort log rotation; never block service startup.
+  }
+}
+
 async function runServiceEntry({
   stateDir = process.argv[2], processImpl = process, scheduleBridgeUpdate, readManagedRelay, onStatus,
 } = {}) {
@@ -29,6 +41,7 @@ async function runServiceEntry({
   fs.mkdirSync(logs, { recursive: true, mode: 0o700 });
   for (const [stream, filename] of [[processImpl.stdout, 'bridge.stdout.log'], [processImpl.stderr, 'bridge.stderr.log']]) {
     const logPath = path.join(logs, filename);
+    rotateServiceLogIfNeeded(logPath);
     const fd = fs.openSync(logPath, 'a', 0o600);
     protectPrivatePath(logPath);
     stream.write = (chunk, encoding, callback) => {

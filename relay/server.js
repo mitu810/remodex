@@ -53,6 +53,12 @@ function createRelayServer({
       trustProxy,
     });
   });
+  server.on("clientError", (err, socket) => {
+    relayLog("warn", `http clientError code=${err?.code || "unknown"} message=${err?.message || "unknown"}`);
+    if (socket.writable) {
+      socket.end("HTTP/1.1 400 Bad Request\r\n\r\n");
+    }
+  });
   const wss = new WebSocketServer({
     noServer: true,
     perMessageDeflate: true,
@@ -65,18 +71,20 @@ function createRelayServer({
   server.on("upgrade", (req, socket, head) => {
     const pathname = safePathname(req.url);
     const loggedPathname = redactRelayPathname(pathname);
-    console.log(
-      `[relay] upgrade request path=${loggedPathname} remote=${clientAddressKey(req, { trustProxy })} `
-      + `role=${readUpgradeRole(req) || "missing"}`
-    );
+    const remote = clientAddressKey(req, { trustProxy });
+    const role = readUpgradeRole(req) || "missing";
+    relayLog("log", `upgrade request path=${loggedPathname} remote=${remote} role=${role}`);
+    socket.on("error", (err) => {
+      relayLog("warn", `upgrade socket error path=${loggedPathname} remote=${remote} code=${err?.code || "unknown"} message=${err?.message || "unknown"}`);
+    });
     if (!pathname.startsWith("/relay/")) {
-      console.log(`[relay] rejecting upgrade for non-relay path: ${loggedPathname}`);
+      relayLog("log", `rejecting upgrade for non-relay path: ${loggedPathname} remote=${remote}`);
       socket.destroy();
       return;
     }
 
-    if (!upgradeRateLimiter.allow(clientAddressKey(req, { trustProxy }))) {
-      console.log(`[relay] rejecting upgrade due to rate limit: ${loggedPathname}`);
+    if (!upgradeRateLimiter.allow(remote)) {
+      relayLog("warn", `rejecting upgrade due to rate limit: ${loggedPathname} remote=${remote}`);
       socket.write(
         "HTTP/1.1 429 Too Many Requests\r\n" +
         "Connection: close\r\n" +
@@ -131,6 +139,7 @@ async function handleHTTPRequest(req, res, {
 
   const requestKey = clientAddressKey(req, { trustProxy });
   if (!httpRateLimiter.allow(requestKey)) {
+    relayLog("warn", `http 429 rate_limited path=${redactRelayPathname(pathname)} remote=${requestKey}`);
     return writeRateLimitResponse(res);
   }
 
@@ -142,9 +151,10 @@ async function handleHTTPRequest(req, res, {
       });
     }
     if (!pushRateLimiter.allow(`${requestKey}:register-device`)) {
+      relayLog("warn", `http 429 rate_limited path=${pathname} remote=${requestKey}`);
       return writeRateLimitResponse(res);
     }
-    return handleJSONRoute(req, res, async (body) => pushSessionService.registerDevice(body));
+    return handleJSONRoute(req, res, async (body) => pushSessionService.registerDevice(body), { pathname, remote: requestKey });
   }
 
   if (req.method === "POST" && pathname === "/v1/push/session/notify-completion") {
@@ -155,17 +165,18 @@ async function handleHTTPRequest(req, res, {
       });
     }
     if (!pushRateLimiter.allow(`${requestKey}:notify-completion`)) {
+      relayLog("warn", `http 429 rate_limited path=${pathname} remote=${requestKey}`);
       return writeRateLimitResponse(res);
     }
-    return handleJSONRoute(req, res, async (body) => pushSessionService.notifyCompletion(body));
+    return handleJSONRoute(req, res, async (body) => pushSessionService.notifyCompletion(body), { pathname, remote: requestKey });
   }
 
   if (req.method === "POST" && isRelayHTTPAPIPath(pathname, "/v1/trusted/session/resolve")) {
-    return handleJSONRoute(req, res, async (body) => resolveTrustedMacSession(body));
+    return handleJSONRoute(req, res, async (body) => resolveTrustedMacSession(body), { pathname, remote: requestKey });
   }
 
   if (req.method === "POST" && isRelayHTTPAPIPath(pathname, "/v1/pairing/code/resolve")) {
-    return handleJSONRoute(req, res, async (body) => resolvePairingCode(body));
+    return handleJSONRoute(req, res, async (body) => resolvePairingCode(body), { pathname, remote: requestKey });
   }
 
   return writeJSON(res, 404, {
@@ -174,19 +185,24 @@ async function handleHTTPRequest(req, res, {
   });
 }
 
-async function handleJSONRoute(req, res, handler) {
+async function handleJSONRoute(req, res, handler, { pathname = "", remote = "unknown" } = {}) {
+  const safePath = redactRelayPathname(pathname || safePathname(req.url));
   try {
     const body = await readJSONBody(req);
     const result = await handler(body);
+    relayLog("log", `http 200 path=${safePath} remote=${remote}`);
     return writeJSON(res, 200, result);
   } catch (error) {
+    const status = error.status || 500;
+    const code = error.code || "internal_error";
+    relayLog("warn", `http ${status} path=${safePath} remote=${remote} code=${code} error=${error.message || "Internal server error"}`);
     if (error.status === 413) {
       res.setHeader("Connection", "close");
     }
-    return writeJSON(res, error.status || 500, {
+    return writeJSON(res, status, {
       ok: false,
       error: error.message || "Internal server error",
-      code: error.code || "internal_error",
+      code,
     });
   }
 }
@@ -301,6 +317,17 @@ function createRuntimeMetrics() {
 
 function nanosecondsToMilliseconds(value) {
   return Number.isFinite(value) ? Math.round(value / 1_000_000) : 0;
+}
+
+function relayLog(level, message) {
+  const line = `${new Date().toISOString()} [relay] ${message}`;
+  if (level === "warn") {
+    console.warn(line);
+  } else if (level === "error") {
+    console.error(line);
+  } else {
+    console.log(line);
+  }
 }
 
 function safePathname(rawUrl) {
@@ -441,7 +468,7 @@ if (require.main === module) {
   const bindHost = process.env.RELAY_BIND_HOST || "0.0.0.0";
   const { server } = createRelayServer({ enablePushService, trustProxy });
   server.listen(port, bindHost, () => {
-    console.log(`[relay] listening on ${bindHost}:${port}`);
+    relayLog("log", `listening on ${bindHost}:${port}`);
   });
 }
 

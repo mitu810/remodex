@@ -5,10 +5,12 @@
 // Depends on: SwiftUI, CodexService connection state, SettingsSupportCards
 
 import SwiftUI
+import UIKit
 
 struct SettingsConnectionCard: View {
     @Environment(CodexService.self) private var codex
     @State private var isShowingDisconnectConfirmation = false
+    @State private var didCopyDiagnostics = false
     let onForgetDevice: ((String) -> Void)?
     let onEditComputerName: () -> Void
 
@@ -64,6 +66,22 @@ struct SettingsConnectionCard: View {
                     HapticFeedback.shared.triggerImpactFeedback()
                     guard let deviceId = codex.normalizedCurrentTrustedMacDeviceId else { return }
                     onForgetDevice(deviceId)
+                }
+            }
+
+            if !codex.isSessionReady || codex.lastErrorMessage != nil {
+                SettingsButton(
+                    didCopyDiagnostics
+                        ? String(localized: "Copied Connection Logs")
+                        : String(localized: "Copy Connection Logs")
+                ) {
+                    HapticFeedback.shared.triggerImpactFeedback()
+                    UIPasteboard.general.string = CodexDiagnosticsLog.formattedDump(
+                        connectionPhase: codex.connectionPhaseDisplayLabel,
+                        lastError: codex.lastErrorMessage,
+                        relayURL: codex.normalizedRelayURL
+                    )
+                    didCopyDiagnostics = true
                 }
             }
         }

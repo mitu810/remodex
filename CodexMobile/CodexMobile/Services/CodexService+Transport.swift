@@ -163,6 +163,11 @@ private struct CodexManualWebSocketEndpoint {
 }
 
 nonisolated private func codexLogPairingTransport(_ message: String, isFailure: Bool = false) {
+    CodexDiagnosticsLog.record(
+        category: "pairing",
+        level: isFailure ? .error : .info,
+        message
+    )
     #if DEBUG
     guard isFailure || AppEnvironment.verboseDiagnosticsEnabled else { return }
     print("[PAIRING] \(message)")

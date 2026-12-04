@@ -807,7 +807,7 @@ function createBridgeSecureTransport({
 }
 
 function debugSecureLog(message) {
-  console.log(`[remodex][secure] ${message}`);
+  console.log(`${new Date().toISOString()} [remodex][secure] ${message}`);
 }
 
 function shortId(value) {
@@ -958,6 +958,7 @@ function nonceForDirection(sender, counter) {
 }
 
 function createSecureError({ code, message }) {
+  debugSecureLog(`secureError code=${code || "unknown"} message=${message || ""}`);
   return {
     kind: "secureError",
     code,

@@ -99,6 +99,10 @@ extension CodexService {
         try Task.checkCancellation()
 
         let normalizedServerURL = serverURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        CodexDiagnosticsLog.record(
+            category: "connection",
+            "connect start target=\(CodexDiagnosticsLog.redactRelayURL(normalizedServerURL)) role=\(role ?? "iphone")"
+        )
         let url = try validateConnectionURL(normalizedServerURL)
         try await requestLocalNetworkAuthorizationIfNeeded(for: url)
         try Task.checkCancellation()
@@ -112,8 +116,14 @@ extension CodexService {
         let transport: CodexWebSocketTransport
         do {
             transport = try await establishWebSocketConnection(url: url, token: trimmedToken, role: role)
+            CodexDiagnosticsLog.record(category: "connection", "websocket established")
         } catch {
             try Task.checkCancellation()
+            CodexDiagnosticsLog.record(
+                category: "connection",
+                level: .error,
+                "websocket failed: \(error.localizedDescription)"
+            )
             let friendlyMessage = userFacingConnectError(
                 error: error,
                 attemptedURL: normalizedServerURL,
@@ -161,13 +171,19 @@ extension CodexService {
         let isTrustedReconnectAttempt = hasTrustedReconnectContext
 
         do {
+            CodexDiagnosticsLog.record(
+                category: "connection",
+                "starting secure handshake (trustedReconnect=\(isTrustedReconnectAttempt))"
+            )
             try await performSecureHandshake()
             try Task.checkCancellation()
 
             isConnected = true
             lastErrorMessage = nil
+            CodexDiagnosticsLog.record(category: "connection", "secure handshake complete; initializing Codex session")
             try await initializeSession()
             try Task.checkCancellation()
+            CodexDiagnosticsLog.record(category: "connection", "session initialized")
             flushPendingReplayDiscontinuityHistoryRefresh()
             shouldAutoReconnectOnForeground = false
             connectionRecoveryState = .idle
@@ -627,6 +643,12 @@ extension CodexService {
 
         cancelRuntimeSettingsUpdates()
         let disposition = receiveErrorDisposition(for: error, relayCloseCode: relayCloseCode)
+        let closeCodeText = relayCloseCode.map { String(describing: $0) } ?? "none"
+        CodexDiagnosticsLog.record(
+            category: "connection",
+            level: .warning,
+            "receiveError closeCode=\(closeCodeText) error=\(error.localizedDescription) clearSession=\(disposition.shouldClearSavedRelaySession) autoReconnect=\(disposition.shouldAutoReconnectOnForeground)"
+        )
         isConnected = false
         isInitialized = false
         shouldAutoReconnectOnForeground = disposition.shouldAutoReconnectOnForeground

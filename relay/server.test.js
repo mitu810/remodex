@@ -1198,3 +1198,34 @@ function base64ToBase64Url(value) {
     .replaceAll("/", "_")
     .replace(/=+$/g, "");
 }
+
+test("relay logs rejected mobile connections and HTTP route errors without leaking session ids", async () => {
+  const capturedLogs = [];
+  const originalLog = console.log;
+  const originalWarn = console.warn;
+  console.log = (...args) => capturedLogs.push(args.join(" "));
+  console.warn = (...args) => capturedLogs.push(args.join(" "));
+
+  try {
+    await withServer(async ({ port }) => {
+      const mobile = new WebSocket(`ws://127.0.0.1:${port}/relay/secret-missing-session?role=iphone`);
+      const closed = onceClosed(mobile);
+      const code = await closed;
+      assert.equal(code, 4002);
+
+      const response = await fetch(`http://127.0.0.1:${port}/v1/pairing/code/resolve`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ code: "INVALID1" }),
+      });
+      assert.equal(response.status, 400);
+    });
+  } finally {
+    console.log = originalLog;
+    console.warn = originalWarn;
+  }
+
+  assert.ok(capturedLogs.some((line) => line.includes("4002: Mac session not available")));
+  assert.ok(capturedLogs.some((line) => line.includes("http 400 path=/v1/pairing/code/resolve")));
+  assert.ok(capturedLogs.every((line) => !line.includes("secret-missing-session")));
+});

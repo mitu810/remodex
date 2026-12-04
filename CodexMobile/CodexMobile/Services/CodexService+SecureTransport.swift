@@ -1567,6 +1567,7 @@ private extension CodexService {
     }
 
     func debugSecureLog(_ message: String) {
+        CodexDiagnosticsLog.record(category: "secure", message)
         #if DEBUG
         guard AppEnvironment.verboseDiagnosticsEnabled else { return }
         print("[CodexSecure] \(message)")

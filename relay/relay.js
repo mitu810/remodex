@@ -72,9 +72,9 @@ function setupRelay(
     for (const ws of wss.clients) {
       if (ws._relayAlive === false) {
         relayMetrics.heartbeatTerminations += 1;
-        console.warn(
-          `[relay] heartbeat terminated ${ws._relayRole || "unknown"} `
-          + `${relaySessionLogLabel(ws._relaySessionId || "")}`
+        relayLog(
+          "warn",
+          `heartbeat terminated ${ws._relayRole || "unknown"} ${relaySessionLogLabel(ws._relaySessionId || "")}`
         );
         ws.terminate();
         continue;
@@ -97,6 +97,10 @@ function setupRelay(
     ws._relayRole = role;
 
     if (!sessionId || (role !== "mac" && !isRelayMobileRole(role))) {
+      relayLog(
+        "warn",
+        `rejecting connection (4000: invalid session or role) role=${role || "missing"} ${relaySessionLogLabel(sessionId || "")}`
+      );
       ws.close(4000, "Missing sessionId or invalid x-role header/query");
       return;
     }
@@ -108,6 +112,10 @@ function setupRelay(
 
     // Only the Mac host is allowed to create a fresh session room.
     if (isRelayMobileRole(role) && !sessions.has(sessionId)) {
+      relayLog(
+        "warn",
+        `rejecting mobile (${role}) -> ${relaySessionLogLabel(sessionId)} (4002: Mac session not available; activeSessions=${sessions.size})`
+      );
       ws.close(CLOSE_CODE_SESSION_UNAVAILABLE, "Mac session not available");
       return;
     }
@@ -126,6 +134,10 @@ function setupRelay(
     const session = sessions.get(sessionId);
 
     if (isRelayMobileRole(role) && !canAcceptMobileClientConnection(session)) {
+      relayLog(
+        "warn",
+        `rejecting mobile (${role}) -> ${relaySessionLogLabel(sessionId)} (4002: Mac absent and grace expired)`
+      );
       ws.close(CLOSE_CODE_SESSION_UNAVAILABLE, "Mac session not available");
       return;
     }
@@ -143,16 +155,24 @@ function setupRelay(
       if (session.notificationSecret && notificationSecret
           && session.notificationSecret !== notificationSecret) {
         // A restarted bridge keeps the relay room but loses its mobile encryption keys.
+        relayLog(
+          "log",
+          `closing ${session.clients.size} stale mobile client(s) -> ${relaySessionLogLabel(sessionId)} (4002: Bridge restarted)`
+        );
         closeSessionClients(session, CLOSE_CODE_SESSION_UNAVAILABLE, "Bridge restarted");
       }
       session.notificationSecret = notificationSecret;
       session.macRegistration = readMacRegistrationHeaders(req.headers, sessionId);
       if (session.mac && session.mac.readyState === WebSocket.OPEN) {
+        relayLog(
+          "log",
+          `closing previous Mac connection -> ${relaySessionLogLabel(sessionId)} (4001: Replaced by new Mac connection)`
+        );
         session.mac.close(4001, "Replaced by new Mac connection");
       }
       session.mac = ws;
       registerLiveMacSession(session.macRegistration);
-      console.log(`[relay] Mac connected -> ${relaySessionLogLabel(sessionId)}`);
+      relayLog("log", `Mac connected -> ${relaySessionLogLabel(sessionId)}`);
     } else {
       // Keep one live mobile RPC client per session to avoid competing sockets.
       for (const existingClient of session.clients) {
@@ -163,6 +183,10 @@ function setupRelay(
           existingClient.readyState === WebSocket.OPEN
           || existingClient.readyState === WebSocket.CONNECTING
         ) {
+          relayLog(
+            "log",
+            `closing previous mobile (${role}) -> ${relaySessionLogLabel(sessionId)} (4003: Replaced by newer mobile connection)`
+          );
           existingClient.close(
             CLOSE_CODE_IPHONE_REPLACED,
             "Replaced by newer mobile connection"
@@ -172,9 +196,9 @@ function setupRelay(
       }
 
       session.clients.add(ws);
-      console.log(
-        `[relay] Mobile connected (${role}) -> ${relaySessionLogLabel(sessionId)} `
-        + `(${session.clients.size} client(s))`
+      relayLog(
+        "log",
+        `Mobile connected (${role}) -> ${relaySessionLogLabel(sessionId)} (${session.clients.size} client(s))`
       );
     }
 
@@ -199,17 +223,27 @@ function setupRelay(
         // a reconnect, so fail fast with an explicit retry-required close instead
         // of silently dropping queued client work during a later flush.
         relayMetrics.mobileMessagesRejectedDuringMacAbsence += 1;
+        relayLog(
+          "warn",
+          `rejecting mobile message during Mac absence (${role}) -> ${relaySessionLogLabel(sessionId)} (4004)`
+        );
         ws.close(CLOSE_CODE_MAC_ABSENCE_BUFFER_FULL, "Mac temporarily unavailable");
       }
     });
 
-    ws.on("close", () => {
+    ws.on("close", (code, reasonBuffer) => {
       relayMetrics.closedConnections += 1;
+      const closeReason = Buffer.isBuffer(reasonBuffer)
+        ? reasonBuffer.toString("utf8").trim()
+        : typeof reasonBuffer === "string"
+          ? reasonBuffer.trim()
+          : "";
+      const closeDetail = `code=${code}${closeReason ? ` reason=${closeReason}` : ""}`;
       if (role === "mac") {
         if (session.mac === ws) {
           session.mac = null;
           unregisterLiveMacSession(session.macRegistration, sessionId);
-          console.log(`[relay] Mac disconnected -> ${relaySessionLogLabel(sessionId)}`);
+          relayLog("log", `Mac disconnected -> ${relaySessionLogLabel(sessionId)} (${closeDetail})`);
           if (session.clients.size > 0) {
             scheduleMacAbsenceTimeout(sessionId, {
               macAbsenceGraceMs,
@@ -222,18 +256,18 @@ function setupRelay(
         }
       } else {
         session.clients.delete(ws);
-        console.log(
-          `[relay] Mobile disconnected (${role}) -> ${relaySessionLogLabel(sessionId)} `
-          + `(${session.clients.size} remaining)`
+        relayLog(
+          "log",
+          `Mobile disconnected (${role}) -> ${relaySessionLogLabel(sessionId)} (${session.clients.size} remaining, ${closeDetail})`
         );
       }
       scheduleCleanup(sessionId, { setTimeoutFn });
     });
 
     ws.on("error", (err) => {
-      console.error(
-        `[relay] WebSocket error (${role}, ${relaySessionLogLabel(sessionId)}):`,
-        err.message
+      relayLog(
+        "error",
+        `WebSocket error (${role}, ${relaySessionLogLabel(sessionId)}): ${err?.message || "unknown error"}`
       );
     });
   });
@@ -258,7 +292,7 @@ function scheduleCleanup(sessionId, { setTimeoutFn = setTimeout } = {}) {
     ) {
       unregisterLiveMacSession(activeSession.macRegistration, sessionId);
       sessions.delete(sessionId);
-      console.log(`[relay] ${relaySessionLogLabel(sessionId)} cleaned up`);
+      relayLog("log", `${relaySessionLogLabel(sessionId)} cleaned up`);
     }
   }, CLEANUP_DELAY_MS);
   session.cleanupTimer.unref?.();
@@ -286,6 +320,10 @@ function scheduleMacAbsenceTimeout(
     activeSession.macAbsenceTimer = null;
     activeSession.notificationSecret = null;
     unregisterLiveMacSession(activeSession.macRegistration, sessionId);
+    relayLog(
+      "warn",
+      `Mac absence grace expired (${macAbsenceGraceMs}ms) -> ${relaySessionLogLabel(sessionId)}, closing ${activeSession.clients.size} client(s)`
+    );
     closeSessionClients(activeSession, CLOSE_CODE_SESSION_UNAVAILABLE, "Mac disconnected");
     scheduleCleanup(sessionId, { setTimeoutFn });
   }, macAbsenceGraceMs);
@@ -325,6 +363,17 @@ function closeSessionClients(session, code, reason) {
     if (client.readyState === WebSocket.OPEN || client.readyState === WebSocket.CONNECTING) {
       client.close(code, reason);
     }
+  }
+}
+
+function relayLog(level, message) {
+  const line = `${new Date().toISOString()} [relay] ${message}`;
+  if (level === "warn") {
+    console.warn(line);
+  } else if (level === "error") {
+    console.error(line);
+  } else {
+    console.log(line);
   }
 }
 
