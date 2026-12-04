@@ -22,6 +22,8 @@ const GIT_DRAFT_PATCH_MAX_BYTES = 80_000;
 const EMPTY_TREE_HASH = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 const DEFAULT_GIT_WRITER_MODEL = "gpt-5.4-mini";
 const STATUS_UPSTREAM_FETCH_TTL_MS = 15_000;
+const UNTRACKED_DIFF_CONCURRENCY = 4;
+const UNTRACKED_DIFF_MAX_FILES = 200;
 
 let runStructuredCodexJsonImpl = runStructuredCodexJson;
 let runGitHubCliImpl = runGitHubCli;
@@ -1857,16 +1859,39 @@ async function gitDiffAgainstBase(cwd, baseRef) {
   return git(cwd, "diff", "--binary", "--find-renames", baseRef);
 }
 
+async function mapWithConcurrency(items, concurrency, worker) {
+  const results = new Array(items.length);
+  let nextIndex = 0;
+  const workerCount = Math.max(1, Math.min(concurrency, items.length));
+
+  await Promise.all(
+    Array.from({ length: workerCount }, async () => {
+      while (nextIndex < items.length) {
+        const index = nextIndex;
+        nextIndex += 1;
+        results[index] = await worker(items[index], index);
+      }
+    })
+  );
+
+  return results;
+}
+
 async function diffTotalsForUntrackedFiles(cwd, filePaths) {
   if (!filePaths.length) {
     return { additions: 0, deletions: 0, binaryFiles: 0 };
   }
 
-  const totals = await Promise.all(
-    filePaths.map(async (filePath) => {
+  // Bound concurrent `git diff --no-index` spawns so repos with many untracked files
+  // cannot exhaust memory or block the bridge event loop.
+  const boundedPaths = filePaths.slice(0, UNTRACKED_DIFF_MAX_FILES);
+  const totals = await mapWithConcurrency(
+    boundedPaths,
+    UNTRACKED_DIFF_CONCURRENCY,
+    async (filePath) => {
       const output = await gitDiffNoIndexNumstat(cwd, filePath);
       return parseNumstatTotals(output);
-    })
+    }
   );
 
   return totals.reduce(
@@ -1997,7 +2022,12 @@ async function diffPatchForUntrackedFiles(cwd, filePaths) {
     return "";
   }
 
-  const patches = await Promise.all(filePaths.map((filePath) => gitDiffNoIndexPatch(cwd, filePath)));
+  const boundedPaths = filePaths.slice(0, UNTRACKED_DIFF_MAX_FILES);
+  const patches = await mapWithConcurrency(
+    boundedPaths,
+    UNTRACKED_DIFF_CONCURRENCY,
+    (filePath) => gitDiffNoIndexPatch(cwd, filePath)
+  );
   return patches.filter(Boolean).join("\n\n");
 }
 

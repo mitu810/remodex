@@ -10,6 +10,8 @@ import UIKit
 enum RootSheetRoute: Identifiable, Equatable {
     case bridgeUpdate(CodexBridgeUpdatePrompt)
     case whatsNew(version: String)
+    case devicesSettings
+    case manualPairingEntry
 
     var id: String {
         switch self {
@@ -17,6 +19,10 @@ enum RootSheetRoute: Identifiable, Equatable {
             return "bridge-update-\(prompt.id.uuidString)"
         case .whatsNew(let version):
             return "whats-new-\(version)"
+        case .devicesSettings:
+            return "devices-settings"
+        case .manualPairingEntry:
+            return "manual-pairing-entry"
         }
     }
 }
@@ -59,10 +65,13 @@ struct ContentView: View {
     @State var isShowingManualScanner = false
     @State var hasDismissedAutomaticScanner = false
     @State var scannerCanReturnToOnboarding = false
-    @State var isShowingManualPairingEntry = false
     @State var manualPairingCode = ""
     @State var manualPairingErrorMessage: String?
     @State var isResolvingManualPairingCode = false
+
+    var isShowingManualPairingEntry: Bool {
+        presentedRootSheet == .manualPairingEntry
+    }
     @State private var isSearchActive = false
     @State var isRetryingBridgeUpdate = false
     @State var isPreparingManualScanner = false
@@ -74,7 +83,7 @@ struct ContentView: View {
     @State private var whatsNewPresentationTask: Task<Void, Never>?
     @State var suppressAutomaticThreadSelection = false
     @State private var sidebarPrewarmTask: Task<Void, Never>?
-    @State private var presentedRootSheet: RootSheetRoute?
+    @State var presentedRootSheet: RootSheetRoute?
     @State private var isWhatsNewPresentationReady = false
     @State private var sidebarGestureDebugSequence = 0
     @State private var activeSidebarGestureDebugID: Int?
@@ -92,7 +101,6 @@ struct ContentView: View {
     // inside the bar.
     @State private var isShowingSettingsCover = false
     @State private var pendingSettingsPairingAction: SettingsPairingAction?
-    @State private var isShowingDevicesSettingsSheet = false
     @State var displayIslandCoordinator = RemodexDisplayIslandCoordinator()
     @AppStorage("codex.hasSeenOnboarding") var hasSeenOnboarding = false
     @AppStorage("codex.whatsNew.lastPresentedVersion") private var lastPresentedWhatsNewVersion = ""
@@ -298,6 +306,26 @@ struct ContentView: View {
                     bridgeUpdateSheet(prompt: prompt)
                 case .whatsNew(let version):
                     whatsNewSheet(version: version)
+                case .devicesSettings:
+                    deviceConnectionsSheet(
+                        onAddConnection: presentMyMacsScanner,
+                        onPairWithCode: presentMyMacsPairingCode
+                    )
+                    .environment(codex)
+                    .presentationDetents([.large])
+                    .presentationDragIndicator(.visible)
+                case .manualPairingEntry:
+                    ManualPairingCodeSheet(
+                        code: $manualPairingCode,
+                        errorMessage: manualPairingErrorMessage,
+                        isSubmitting: isResolvingManualPairingCode,
+                        onSubmit: submitManualPairingCode,
+                        onCancel: {
+                            manualPairingCode = ""
+                            manualPairingErrorMessage = nil
+                            dismissPresentedRootSheet()
+                        }
+                    )
                 }
             }
             .alert(
@@ -317,43 +345,12 @@ struct ContentView: View {
             } message: { _ in
                 Text("This chat is no longer available. Start a new chat instead?")
             }
-            .alert("Pairing Error", isPresented: manualPairingErrorAlertIsPresented) {
-                Button("OK", role: .cancel) {
-                    manualPairingErrorMessage = nil
-                }
-            } message: {
-                Text(manualPairingErrorAlertMessage)
-            }
-            .alert("Enter Pairing Code", isPresented: $isShowingManualPairingEntry) {
-                TextField("AB23CD34EF", text: $manualPairingCode)
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
-
-                Button(isResolvingManualPairingCode ? "Connecting..." : "Enter") {
-                    submitManualPairingCode()
-                }
-
-                Button("Cancel", role: .cancel) {
-                    manualPairingCode = ""
-                }
-            } message: {
-                Text("Enter the pairing code shown on your computer. Codes expire after five minutes.")
-            }
             // Settings rides on a full-screen cover instead of `navigationPath`
             // so the gear tap inside the iOS 26 `safeAreaBar` header always
             // surfaces a destination, even if push routing is being swallowed
             // by the Liquid Glass bar chrome.
             .fullScreenCover(isPresented: $isShowingSettingsCover, onDismiss: openPairingAfterSettingsDismissal) {
                 settingsCoverContent
-            }
-            .sheet(isPresented: $isShowingDevicesSettingsSheet) {
-                deviceConnectionsSheet(
-                    onAddConnection: presentMyMacsScanner,
-                    onPairWithCode: presentMyMacsPairingCode
-                )
-                .environment(codex)
-                .presentationDetents([.large])
-                .presentationDragIndicator(.visible)
             }
     }
 
@@ -911,21 +908,6 @@ struct ContentView: View {
         .accessibilityLabel("Menu")
     }
 
-    private var manualPairingErrorAlertIsPresented: Binding<Bool> {
-        Binding(
-            get: { manualPairingErrorMessage != nil },
-            set: { isPresented in
-                if !isPresented {
-                    manualPairingErrorMessage = nil
-                }
-            }
-        )
-    }
-
-    private var manualPairingErrorAlertMessage: String {
-        manualPairingErrorMessage ?? String(localized: "Could not resolve that pairing code.")
-    }
-
     // Offers a one-tap display wake for the best local-style relay we still know about, even if only the trusted record remains.
     private var canWakeSavedMacDisplay: Bool {
         homeConnectionPhase == .offline && codex.canWakePreferredMacDisplay
@@ -1027,10 +1009,18 @@ struct ContentView: View {
 
     // MARK: - Gestures
 
+    private var canProcessSidebarSwipe: Bool {
+        navigationPath.isEmpty
+            && presentedRootSheet == nil
+            && !isShowingSettingsCover
+            && !isShowingManualScanner
+            && codex.missingNotificationThreadPrompt == nil
+    }
+
     private var edgeDragGesture: some Gesture {
         DragGesture(minimumDistance: 15, coordinateSpace: .global)
             .onChanged { value in
-                guard navigationPath.isEmpty else { return }
+                guard canProcessSidebarSwipe else { return }
                 guard !sidebarGestureAutoCommitted else { return }
 
                 if !isSidebarOpen {
@@ -1060,7 +1050,7 @@ struct ContentView: View {
                 }
             }
             .onEnded { value in
-                guard navigationPath.isEmpty else { return }
+                guard canProcessSidebarSwipe else { return }
                 if sidebarGestureAutoCommitted {
                     sidebarGestureAutoCommitted = false
                     return
@@ -1364,7 +1354,7 @@ struct ContentView: View {
         if !shouldPresentSidebarAsNavigation {
             closeSidebar()
         }
-        isShowingDevicesSettingsSheet = true
+        presentedRootSheet = .devicesSettings
     }
 
     // Prevents a close-swipe release from also activating whichever sidebar row was under the finger.
@@ -1737,6 +1727,11 @@ struct ContentView: View {
             dismissBridgeUpdatePrompt()
         case .whatsNew(let version):
             dismissWhatsNewSheet(version: version)
+        case .devicesSettings:
+            break
+        case .manualPairingEntry:
+            manualPairingCode = ""
+            manualPairingErrorMessage = nil
         }
 
         syncRootSheetPresentationIfNeeded()

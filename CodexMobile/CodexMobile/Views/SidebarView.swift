@@ -151,13 +151,35 @@ struct SidebarView<ConnectionEmptyStatePanel: View, ConnectionEmptyStateFooter: 
                         .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 12))
                 }
             }
-            .sheet(item: $activeSidebarSheet) { sheet in
-                sidebarSheetContent(sheet)
-            }
-            .sheet(item: $managedWorktreeCleanupRequest) { request in
-                ManagedWorktreeCleanupSheet(localCheckoutPath: request.path)
+            .sheet(item: presentedSidebarSheetBinding) { sheet in
+                switch sheet {
+                case .sidebar(let sheet):
+                    sidebarSheetContent(sheet)
+                case .managedWorktreeCleanup(let request):
+                    ManagedWorktreeCleanupSheet(localCheckoutPath: request.path)
+                }
             }
             .modifier(sidebarPromptsModifier)
+    }
+
+    private var presentedSidebarSheetBinding: Binding<SidebarModalSheetRoute?> {
+        Binding(
+            get: {
+                if let activeSidebarSheet {
+                    return .sidebar(activeSidebarSheet)
+                }
+                if let managedWorktreeCleanupRequest {
+                    return .managedWorktreeCleanup(managedWorktreeCleanupRequest)
+                }
+                return nil
+            },
+            set: { nextValue in
+                if nextValue == nil {
+                    activeSidebarSheet = nil
+                    managedWorktreeCleanupRequest = nil
+                }
+            }
+        )
     }
 
     // Bundles the four destructive/confirmation dialogs into a single modifier so
@@ -944,6 +966,26 @@ private struct SidebarThreadsInlineLoadingView: View {
 // Views/Sidebar/SidebarNewChatProjectPickerSheet.swift so it can carry its own
 // SwiftUI #Preview without dragging in the rest of the sidebar.
 
+private enum SidebarModalSheetRoute: Identifiable {
+    case sidebar(SidebarPresentedSheet)
+    case managedWorktreeCleanup(ManagedWorktreeCleanupRequest)
+
+    var id: String {
+        switch self {
+        case .sidebar(let sheet):
+            return "sidebar-\(sheet.id)"
+        case .managedWorktreeCleanup(let request):
+            return "worktree-\(request.id)"
+        }
+    }
+}
+
+private enum SidebarAlertRoute {
+    case projectDelete
+    case threadDelete
+    case error
+}
+
 // Hosts the four sidebar destructive/error prompts as a single ViewModifier so
 // SidebarView's body keeps a short modifier chain the Swift type-checker can
 // resolve quickly. Pass plain values + Binding<Bool>; keep no @State here.
@@ -967,6 +1009,36 @@ private struct SidebarPromptsModifier: ViewModifier {
     let errorPresented: Binding<Bool>
     let dismissError: () -> Void
 
+    private var activeAlert: SidebarAlertRoute? {
+        if projectDeletePresented.wrappedValue { return .projectDelete }
+        if threadDeletePresented.wrappedValue { return .threadDelete }
+        if errorPresented.wrappedValue { return .error }
+        return nil
+    }
+
+    private var activeAlertPresented: Binding<Bool> {
+        Binding(
+            get: { activeAlert != nil },
+            set: { isPresented in
+                guard !isPresented else { return }
+                if projectDeletePresented.wrappedValue { cancelDeleteProjectGroup() }
+                if threadDeletePresented.wrappedValue { cancelDeleteThread() }
+                if errorPresented.wrappedValue { dismissError() }
+            }
+        )
+    }
+
+    private var activeAlertTitle: String {
+        switch activeAlert {
+        case .projectDelete:
+            return "Remove \"\(projectDeleteTitle)\" from this phone?"
+        case .threadDelete:
+            return "Remove \"\(threadDeleteTitle)\" from this phone?"
+        case .error, nil:
+            return "Action failed"
+        }
+    }
+
     func body(content: Content) -> some View {
         content
             .confirmationDialog(
@@ -979,28 +1051,26 @@ private struct SidebarPromptsModifier: ViewModifier {
             } message: {
                 Text("All active chats in this project will be archived.")
             }
-            .alert(
-                "Remove \"\(projectDeleteTitle)\" from this phone?",
-                isPresented: projectDeletePresented
-            ) {
-                Button("Remove from Phone", role: .destructive, action: confirmDeleteProjectGroup)
-                Button("Cancel", role: .cancel, action: cancelDeleteProjectGroup)
-            } message: {
-                Text("Chats for this project will be deleted only from Remodex on this phone. Nothing is removed from your device or Codex observer.")
-            }
-            .alert(
-                "Remove \"\(threadDeleteTitle)\" from this phone?",
-                isPresented: threadDeletePresented
-            ) {
-                Button("Remove from Phone", role: .destructive, action: confirmDeleteThread)
-                Button("Cancel", role: .cancel, action: cancelDeleteThread)
-            } message: {
-                Text("This only removes the chat from Remodex on this phone. Nothing is removed from your device or Codex observer.")
-            }
-            .alert("Action failed", isPresented: errorPresented) {
-                Button("OK", role: .cancel, action: dismissError)
-            } message: {
-                Text(errorMessage)
+            .alert(activeAlertTitle, isPresented: activeAlertPresented, presenting: activeAlert) { route in
+                switch route {
+                case .projectDelete:
+                    Button("Remove from Phone", role: .destructive, action: confirmDeleteProjectGroup)
+                    Button("Cancel", role: .cancel, action: cancelDeleteProjectGroup)
+                case .threadDelete:
+                    Button("Remove from Phone", role: .destructive, action: confirmDeleteThread)
+                    Button("Cancel", role: .cancel, action: cancelDeleteThread)
+                case .error:
+                    Button("OK", role: .cancel, action: dismissError)
+                }
+            } message: { route in
+                switch route {
+                case .projectDelete:
+                    Text("Chats for this project will be deleted only from Remodex on this phone. Nothing is removed from your device or Codex observer.")
+                case .threadDelete:
+                    Text("This only removes the chat from Remodex on this phone. Nothing is removed from your device or Codex observer.")
+                case .error:
+                    Text(errorMessage)
+                }
             }
     }
 }

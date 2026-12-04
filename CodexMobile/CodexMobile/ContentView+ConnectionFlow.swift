@@ -183,7 +183,7 @@ extension ContentView {
         if !clipboardString.isEmpty {
             manualPairingCode = clipboardString
         }
-        isShowingManualPairingEntry = true
+        presentedRootSheet = .manualPairingEntry
 
         stopReconnectForManualPairing()
     }
@@ -220,7 +220,7 @@ extension ContentView {
                     return
                 }
 
-                isShowingManualPairingEntry = false
+                dismissPresentedRootSheet()
                 manualPairingCode = ""
                 withAnimation {
                     hasSeenOnboarding = true

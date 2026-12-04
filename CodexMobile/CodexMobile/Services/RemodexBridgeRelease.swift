@@ -2,6 +2,11 @@
 
 import Foundation
 
+enum RemodexBridgeReleaseError: Error {
+    case httpStatus(Int)
+    case missingReleaseAsset
+}
+
 enum RemodexBridgeRelease {
     static let repository = "mitu810/remodex"
     static let url = URL(string: "https://github.com/\(repository)/releases/latest")!
@@ -14,16 +19,45 @@ enum RemodexBridgeRelease {
         request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
         request.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
         let (data, response) = try await URLSession.shared.data(for: request)
-        guard (response as? HTTPURLResponse)?.statusCode == 200 else {
+        guard let httpResponse = response as? HTTPURLResponse else {
             throw URLError(.badServerResponse)
+        }
+        guard httpResponse.statusCode == 200 else {
+            throw RemodexBridgeReleaseError.httpStatus(httpResponse.statusCode)
         }
         let decoder = JSONDecoder()
         decoder.keyDecodingStrategy = .convertFromSnakeCase
         let release = try decoder.decode(Release.self, from: data)
         guard let version = release.bridgeVersion else {
-            throw URLError(.cannotParseResponse)
+            throw RemodexBridgeReleaseError.missingReleaseAsset
         }
         return version
+    }
+
+    static func failureGuidanceMessage(for error: Error) -> String {
+        if let releaseError = error as? RemodexBridgeReleaseError {
+            switch releaseError {
+            case .httpStatus(let code) where code == 403 || code == 429:
+                return String(localized: "GitHub API rate limit reached (HTTP \(code)). Tap Status to try again later.")
+            case .httpStatus(let code):
+                return String(localized: "GitHub returned HTTP \(code) while checking bridge updates. Tap Status to try again.")
+            case .missingReleaseAsset:
+                return String(localized: "The latest GitHub release is missing a valid bridge update package. Tap Status to try again.")
+            }
+        }
+
+        if let urlError = error as? URLError {
+            switch urlError.code {
+            case .timedOut:
+                return String(localized: "Timed out after 10s reaching api.github.com. Check your network or proxy and tap Status to try again.")
+            case .notConnectedToInternet, .networkConnectionLost, .cannotFindHost, .cannotConnectToHost, .dnsLookupFailed:
+                return String(localized: "Could not reach api.github.com (\(urlError.localizedDescription)). Tap Status to try again.")
+            default:
+                return String(localized: "GitHub update check failed (\(urlError.localizedDescription)). Tap Status to try again.")
+            }
+        }
+
+        return String(localized: "Could not check GitHub for bridge updates (\(error.localizedDescription)). Tap Status to try again.")
     }
 
     private struct Release: Decodable {

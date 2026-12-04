@@ -175,6 +175,7 @@ struct RemodexDisplayIslandLiveActivity: Widget {
             .keylineTint(status.activityTint)
             .widgetURL(state.primaryThreadURL)
         }
+        .supplementalActivityFamilies([.small])
     }
 }
 
@@ -187,31 +188,85 @@ private enum RemodexActivityPalette {
 }
 
 private struct RemodexDisplayIslandLockScreenView: View {
+    @Environment(\.activityFamily) private var activityFamily
     let state: RemodexDisplayIslandAttributes.ContentState
     let isStale: Bool
 
     var body: some View {
         let primary = state.prioritizedConversations.first
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 7) {
+        if activityFamily == .small {
+            RemodexWatchActivityView(state: state, primary: primary, isStale: isStale)
+        } else {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 7) {
+                    RemodexDisplayIslandMark()
+                        .frame(width: 17, height: 17)
+                        .accessibilityHidden(true)
+                    Text("Remodex")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(RemodexActivityPalette.primary)
+                    Spacer(minLength: 6)
+                    RemodexActivityContextLabel(state: state, primary: primary, isStale: isStale)
+                }
+                if let primary {
+                    RemodexActivityPrimaryRow(
+                        conversation: primary,
+                        status: primary.activityStatus(isStale: isStale)
+                    )
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 14)
+        }
+    }
+}
+
+private struct RemodexWatchActivityView: View {
+    let state: RemodexDisplayIslandAttributes.ContentState
+    let primary: RemodexDisplayIslandConversation?
+    let isStale: Bool
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 5) {
                 RemodexDisplayIslandMark()
-                    .frame(width: 17, height: 17)
+                    .frame(width: 14, height: 14)
                     .accessibilityHidden(true)
                 Text("Remodex")
-                    .font(.subheadline.weight(.semibold))
+                    .font(.caption.weight(.semibold))
                     .foregroundStyle(RemodexActivityPalette.primary)
-                Spacer(minLength: 6)
+                Spacer(minLength: 4)
                 RemodexActivityContextLabel(state: state, primary: primary, isStale: isStale)
             }
+
             if let primary {
-                RemodexActivityPrimaryRow(
-                    conversation: primary,
-                    status: primary.activityStatus(isStale: isStale)
-                )
+                let status = primary.activityStatus(isStale: isStale)
+                HStack(spacing: 8) {
+                    Image(systemName: status.activityIcon)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(status.activityTint)
+                        .frame(width: 24, height: 24)
+                        .background(status.activityTint.opacity(0.16), in: Circle())
+                        .accessibilityHidden(true)
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        RemodexActivityStatusText(conversation: primary, status: status, compact: true)
+                            .foregroundStyle(RemodexActivityPalette.primary)
+                        Text(primary.title)
+                            .font(.caption2)
+                            .foregroundStyle(RemodexActivityPalette.secondary)
+                            .lineLimit(1)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+            } else {
+                Text(RemodexDisplayIslandConversationState.paused.activityShortLabel)
+                    .font(.caption)
+                    .foregroundStyle(RemodexActivityPalette.secondary)
             }
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 14)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
     }
 }
 

@@ -912,8 +912,10 @@ extension CodexService {
         let connectionTimeoutNanoseconds: UInt64 = 12_000_000_000
 
         codexLogPairingTransport("opening URLSessionWebSocketTask")
-        task.resume()
+        webSocketSession = session
+        webSocketTask = task
         webSocketSessionDelegate = delegate
+        task.resume()
 
         let timeoutTask = Task { [weak task, weak delegate] in
             try? await Task.sleep(nanoseconds: connectionTimeoutNanoseconds)
@@ -926,7 +928,15 @@ extension CodexService {
         defer { timeoutTask.cancel() }
 
         do {
-            try await delegate.waitForOpen()
+            try await withTaskCancellationHandler {
+                try Task.checkCancellation()
+                try await delegate.waitForOpen()
+                try Task.checkCancellation()
+            } onCancel: { [weak task, weak session, weak delegate] in
+                task?.cancel(with: .goingAway, reason: nil)
+                session?.invalidateAndCancel()
+                delegate?.resolveOpen(with: .failure(CancellationError()))
+            }
             codexLogPairingTransport("URLSessionWebSocketTask connected")
         } catch {
             codexLogPairingTransport(
@@ -935,7 +945,9 @@ extension CodexService {
             )
             task.cancel(with: .goingAway, reason: nil)
             session.invalidateAndCancel()
-            webSocketSessionDelegate = nil
+            if webSocketTask === task { webSocketTask = nil }
+            if webSocketSession === session { webSocketSession = nil }
+            if webSocketSessionDelegate === delegate { webSocketSessionDelegate = nil }
             throw error
         }
 

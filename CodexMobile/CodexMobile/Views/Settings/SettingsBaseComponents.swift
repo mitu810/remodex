@@ -90,9 +90,16 @@ struct SettingsValueRow: View {
     let value: String
     var valueColor: Color = .secondary
     var usesMonospacedValue: Bool = false
+    var leadingSystemImage: String? = nil
 
     var body: some View {
         HStack(alignment: .firstTextBaseline, spacing: 12) {
+            if let leadingSystemImage {
+                RemodexIcon.image(systemName: leadingSystemImage)
+                    .frame(width: 22, height: 22, alignment: .center)
+                    .foregroundStyle(.primary)
+            }
+
             Text(title)
                 .font(AppFont.body())
                 .foregroundStyle(.primary)

@@ -1042,7 +1042,7 @@ extension CodexService {
                 || isBenignDisconnect)
 
         let connectionRecoveryState: CodexConnectionRecoveryState = shouldAttemptAutoRecovery
-            ? .retrying(attempt: 0, message: recoveryStatusMessage(for: error))
+            ? .retrying(attempt: 0, message: recoveryStatusMessage(for: error, relayCloseCode: relayCloseCode))
             : .idle
 
         let lastErrorMessage: String?
@@ -1319,15 +1319,32 @@ extension CodexService {
         return nil
     }
 
-    func recoveryStatusMessage(for error: Error) -> String {
+    func recoveryStatusMessage(
+        for error: Error,
+        relayCloseCode: NWProtocolWebSocket.CloseCode? = nil
+    ) -> String {
         if let message = connectionStageTimeoutMessage(error) { return message }
+        if let retryableSessionUnavailableMessage = retryableSessionUnavailableMessage(for: relayCloseCode)
+            ?? retryableSessionUnavailableMessage(forConnectError: error) {
+            return retryableSessionUnavailableMessage
+        }
+        if let closeCode = relayCloseCodeRawValue(relayCloseCode) ?? relayCloseCodeRawValue(fromConnectError: error) {
+            return String(localized: "Relay closed (code \(Int(closeCode))). Retrying…")
+        }
         if isRetryableSavedSessionConnectError(error) {
-            return "Reconnecting..."
+            return String(localized: "Saved relay session unavailable. Retrying…")
         }
+        let detail = error.localizedDescription.trimmingCharacters(in: .whitespacesAndNewlines)
         if isRecoverableTransientConnectionError(error) {
-            return "Connection timed out. Retrying..."
+            if !detail.isEmpty {
+                return String(localized: "Connection interrupted (\(detail)). Retrying…")
+            }
+            return String(localized: "Connection timed out. Retrying…")
         }
-        return "Reconnecting..."
+        if !detail.isEmpty {
+            return String(localized: "Disconnected (\(detail)). Retrying…")
+        }
+        return String(localized: "Reconnecting…")
     }
 
     func userFacingConnectFailureMessage(_ error: Error) -> String {

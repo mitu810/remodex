@@ -157,9 +157,9 @@ final class ContentViewModel {
         codex.lastErrorMessage = nil
         codex.cancelTrustedSessionResolve()
 
-        if codex.isConnecting || codex.isConnected || codex.connectionAttempt != nil {
-            codex.disconnectImmediately()
-        }
+        // Always tear down any lingering socket, pending RPCs, or secure handshake state,
+        // even if `isConnecting` / `isConnected` already flipped during a prior drop.
+        codex.disconnectImmediately()
     }
 
     private func invalidateAutoReconnect() {

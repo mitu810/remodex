@@ -15,6 +15,49 @@ enum TurnWorktreeOverlayRoute: Equatable {
     case fork
 }
 
+private enum TurnFullScreenCoverRoute: Identifiable {
+    case camera
+    case workspaceFilePreview(WorkspaceFilePreviewRequest)
+    case visualizationPreview(AssistantVisualizationPreviewRequest)
+
+    var id: String {
+        switch self {
+        case .camera:
+            return "camera"
+        case .workspaceFilePreview(let request):
+            return "workspace-file-\(request.id)"
+        case .visualizationPreview(let request):
+            return "visualization-\(request.id)"
+        }
+    }
+}
+
+private enum TurnSheetRoute: Identifiable {
+    case threadPath
+    case status
+    case goal
+    case voiceSetup
+    case repositoryDiff(TurnDiffPresentation)
+    case assistantRevert
+
+    var id: String {
+        switch self {
+        case .threadPath:
+            return "thread-path"
+        case .status:
+            return "status"
+        case .goal:
+            return "goal"
+        case .voiceSetup:
+            return "voice-setup"
+        case .repositoryDiff(let presentation):
+            return "repository-diff-\(presentation.id)"
+        case .assistantRevert:
+            return "assistant-revert"
+        }
+    }
+}
+
 struct TurnView: View {
     let thread: CodexThread
     let isWakingMacDisplayRecovery: Bool
@@ -340,20 +383,21 @@ struct TurnView: View {
         }
         .animation(.spring(response: 0.35, dampingFraction: 0.88), value: viewModel.gitActionLoadingTitle)
         .animation(.spring(response: 0.35, dampingFraction: 0.88), value: viewModel.gitActionSuccess?.id)
-        .fullScreenCover(isPresented: isCameraPresentedBinding) {
-            CameraImagePicker { data in
-                viewModel.enqueueCapturedImageData(data, codex: codex, threadID: thread.id)
+        .fullScreenCover(item: activeFullScreenCoverBinding) { route in
+            switch route {
+            case .camera:
+                CameraImagePicker { data in
+                    viewModel.enqueueCapturedImageData(data, codex: codex, threadID: thread.id)
+                }
+                .ignoresSafeArea()
+            case .workspaceFilePreview(let request):
+                WorkspaceLinkedFilePreviewScreen(
+                    request: request,
+                    onDismiss: { workspaceFilePreviewRequest = nil }
+                )
+            case .visualizationPreview(let request):
+                AssistantVisualizationPreviewScreen(request: request)
             }
-            .ignoresSafeArea()
-        }
-        .fullScreenCover(item: $workspaceFilePreviewRequest) { request in
-            WorkspaceLinkedFilePreviewScreen(
-                request: request,
-                onDismiss: { workspaceFilePreviewRequest = nil }
-            )
-        }
-        .fullScreenCover(item: $visualizationPreviewRequest) { request in
-            AssistantVisualizationPreviewScreen(request: request)
         }
         .photosPicker(
             isPresented: isPhotoPickerPresentedBinding,
@@ -495,58 +539,53 @@ struct TurnView: View {
             guard invalidationID > 0 else { return }
             handleVoiceCaptureInvalidation()
         }
-        .sheet(isPresented: $isShowingThreadPathSheet) {
-            if let context = threadNavigationContext(for: resolvedThread) {
-                TurnThreadPathSheet(
-                    context: context,
-                    threadTitle: resolvedThread.displayTitle,
-                    onRenameThread: { newName in
-                        codex.renameThread(thread.id, name: newName)
-                    }
-                )
-            }
-        }
-        .sheet(isPresented: $isShowingStatusSheet) {
-            TurnStatusSheet(
-                contextWindowUsage: codex.contextWindowUsageByThread[thread.id],
-                rateLimitBuckets: codex.rateLimitBuckets,
-                isLoadingRateLimits: codex.isLoadingRateLimits,
-                rateLimitsErrorMessage: codex.rateLimitsErrorMessage
-            )
-        }
-        .sheet(isPresented: $isShowingGoalSheet, onDismiss: {
-            goalSheetObjectivePrefill = nil
-            goalSheetComposerConsumedInput = nil
-        }) {
-            GoalStatusSheet(
-                threadId: thread.id,
-                initialObjectiveDraft: goalSheetObjectivePrefill,
-                onObjectiveSubmitted: { _ in
-                    consumeComposerDraftAfterGoalSubmission()
+        .sheet(item: activeTurnSheetBinding) { route in
+            switch route {
+            case .threadPath:
+                if let context = threadNavigationContext(for: resolvedThread) {
+                    TurnThreadPathSheet(
+                        context: context,
+                        threadTitle: resolvedThread.displayTitle,
+                        onRenameThread: { newName in
+                            codex.renameThread(thread.id, name: newName)
+                        }
+                    )
                 }
-            )
-            .environment(codex)
-        }
-        .sheet(isPresented: $voiceInput.isShowingSetupSheet) {
-            GPTVoiceSetupSheet()
-        }
-        .sheet(item: $repositoryDiffPresentation) { presentation in
-            TurnDiffSheet(
-                title: presentation.title,
-                entries: presentation.entries,
-                bodyText: presentation.bodyText,
-                messageID: presentation.messageID
-            )
-        }
-        .sheet(isPresented: assistantRevertSheetPresentedBinding) {
-            if let assistantRevertSheetState {
-                AssistantRevertSheet(
-                    state: assistantRevertSheetState,
-                    onClose: { self.assistantRevertSheetState = nil },
-                    onConfirm: {
-                        confirmAssistantRevert(gitWorkingDirectory: gitWorkingDirectory)
+            case .status:
+                TurnStatusSheet(
+                    contextWindowUsage: codex.contextWindowUsageByThread[thread.id],
+                    rateLimitBuckets: codex.rateLimitBuckets,
+                    isLoadingRateLimits: codex.isLoadingRateLimits,
+                    rateLimitsErrorMessage: codex.rateLimitsErrorMessage
+                )
+            case .goal:
+                GoalStatusSheet(
+                    threadId: thread.id,
+                    initialObjectiveDraft: goalSheetObjectivePrefill,
+                    onObjectiveSubmitted: { _ in
+                        consumeComposerDraftAfterGoalSubmission()
                     }
                 )
+                .environment(codex)
+            case .voiceSetup:
+                GPTVoiceSetupSheet()
+            case .repositoryDiff(let presentation):
+                TurnDiffSheet(
+                    title: presentation.title,
+                    entries: presentation.entries,
+                    bodyText: presentation.bodyText,
+                    messageID: presentation.messageID
+                )
+            case .assistantRevert:
+                if let assistantRevertSheetState {
+                    AssistantRevertSheet(
+                        state: assistantRevertSheetState,
+                        onClose: { self.assistantRevertSheetState = nil },
+                        onConfirm: {
+                            confirmAssistantRevert(gitWorkingDirectory: gitWorkingDirectory)
+                        }
+                    )
+                }
             }
         }
         .turnViewAlerts(
@@ -932,11 +971,64 @@ struct TurnView: View {
         )
     }
 
-    private var assistantRevertSheetPresentedBinding: Binding<Bool> {
+    private var activeFullScreenCoverBinding: Binding<TurnFullScreenCoverRoute?> {
         Binding(
-            get: { assistantRevertSheetState != nil },
-            set: { isPresented in
-                if !isPresented {
+            get: {
+                if isCameraPresentedBinding.wrappedValue {
+                    return .camera
+                }
+                if let workspaceFilePreviewRequest {
+                    return .workspaceFilePreview(workspaceFilePreviewRequest)
+                }
+                if let visualizationPreviewRequest {
+                    return .visualizationPreview(visualizationPreviewRequest)
+                }
+                return nil
+            },
+            set: { nextValue in
+                if nextValue == nil {
+                    isCameraPresentedBinding.wrappedValue = false
+                    workspaceFilePreviewRequest = nil
+                    visualizationPreviewRequest = nil
+                }
+            }
+        )
+    }
+
+    private var activeTurnSheetBinding: Binding<TurnSheetRoute?> {
+        Binding(
+            get: {
+                if isShowingThreadPathSheet {
+                    return .threadPath
+                }
+                if isShowingStatusSheet {
+                    return .status
+                }
+                if isShowingGoalSheet {
+                    return .goal
+                }
+                if voiceInput.isShowingSetupSheet {
+                    return .voiceSetup
+                }
+                if let repositoryDiffPresentation {
+                    return .repositoryDiff(repositoryDiffPresentation)
+                }
+                if assistantRevertSheetState != nil {
+                    return .assistantRevert
+                }
+                return nil
+            },
+            set: { nextValue in
+                if nextValue == nil {
+                    isShowingThreadPathSheet = false
+                    isShowingStatusSheet = false
+                    if isShowingGoalSheet {
+                        isShowingGoalSheet = false
+                        goalSheetObjectivePrefill = nil
+                        goalSheetComposerConsumedInput = nil
+                    }
+                    voiceInput.isShowingSetupSheet = false
+                    repositoryDiffPresentation = nil
                     assistantRevertSheetState = nil
                 }
             }

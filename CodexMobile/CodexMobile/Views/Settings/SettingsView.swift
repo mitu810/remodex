@@ -661,6 +661,7 @@ private struct SettingsBridgeVersionCard: View {
     @State private var bridgeUpdateFailed = false
     @State private var isCheckingBridgeVersion = false
     @State private var bridgeVersionCheckFailed = false
+    @State private var bridgeVersionCheckErrorMessage: String?
     private var isUpdatingBridge: Bool { updateRequestID != nil || codex.linuxRelayUpdateMigration != nil }
 
     var body: some View {
@@ -812,7 +813,8 @@ private struct SettingsBridgeVersionCard: View {
 
     private var guidanceText: String? {
         if bridgeVersionCheckFailed {
-            return String(localized: "Could not check GitHub for bridge updates. Tap Status to try again.")
+            return bridgeVersionCheckErrorMessage
+                ?? String(localized: "Could not check GitHub for bridge updates. Tap Status to try again.")
         }
 
         guard installedVersion != nil else {
@@ -945,6 +947,7 @@ private struct SettingsBridgeVersionCard: View {
         guard !isCheckingBridgeVersion, !isUpdatingBridge else { return }
         isCheckingBridgeVersion = true
         bridgeVersionCheckFailed = false
+        bridgeVersionCheckErrorMessage = nil
         defer { isCheckingBridgeVersion = false }
 
         async let refreshInstalledVersions: Void = codex.refreshBridgeVersionState()
@@ -952,6 +955,7 @@ private struct SettingsBridgeVersionCard: View {
             checkedLatestBridgeVersion = try await RemodexBridgeRelease.fetchLatestVersion()
         } catch {
             bridgeVersionCheckFailed = true
+            bridgeVersionCheckErrorMessage = RemodexBridgeRelease.failureGuidanceMessage(for: error)
         }
         await refreshInstalledVersions
     }

@@ -18,7 +18,8 @@ struct SettingsAboutCard: View {
             SettingsValueRow(
                 title: String(localized: "App Version"),
                 value: AppEnvironment.appVersionSummary(),
-                usesMonospacedValue: true
+                usesMonospacedValue: true,
+                leadingSystemImage: "app.badge"
             )
             .id(SettingsSearchAnchor.appVersion)
 
