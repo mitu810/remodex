@@ -1672,9 +1672,9 @@ function startBridgeSession({
       }
       await requireIdleThreads(sendCodexRequest);
       if (localDaemon) {
-        if (readInstalledCredential(home) === params.credential
+        if (!desktopRestartFailed
+          && readInstalledCredential(home) === params.credential
           && await readActiveCredentialFingerprint() === credentialFingerprint(params.credential)) {
-          await sendCodexRequest("account/rateLimits/read", {});
           return { restartRequired: false };
         }
         const restartSharedDaemon = await prepareSharedAccountSwitch({
